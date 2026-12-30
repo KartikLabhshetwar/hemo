@@ -66,9 +66,9 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def start(*arguments, token=TOKEN, login=""):
+def start(*arguments, token=TOKEN, **settings):
     log = tempfile.TemporaryFile()
-    process = subprocess.Popen([HEMO, *arguments], stdout=log, stderr=log, env={**os.environ, "HEMO_TOKEN": token, "HEMO_BASIC_AUTH": login})
+    process = subprocess.Popen([HEMO, *arguments], stdout=log, stderr=log, env={**os.environ, "HEMO_TOKEN": token, **settings})
     process.log = log
     RUNNING.append(process)
     return process
@@ -197,7 +197,7 @@ try:
     @check("a password, another host and its own Host header")
     def _():
         login = base64.b64encode(b"ann:open sesame").decode()
-        locked = start("http", f"127.0.0.1:{LOCAL}", *TO, "--subdomain", "locked", "--host-header", "rewrite", "--inspect-port", "0", login="ann:open sesame")
+        locked = start("http", f"127.0.0.1:{LOCAL}", *TO, "--subdomain", "locked", "--host-header", "rewrite", "--inspect-port", "0", HEMO_BASIC_AUTH="ann:open sesame")
         until(locked, f"-> 127.0.0.1:{LOCAL}, with a password")
         assert ask("GET", "/", name="locked")[0] == 401
         assert ask("POST", "/", b"x" * 5_000_000, name="locked", headers={"Authorization": f"Basic {login}"}) == (200, b"x" * 5_000_000)
@@ -223,7 +223,9 @@ try:
         assert start("http", "1", *TO, token="the wrong token here").wait(10) == 1
         assert start("http", "1", *TO, "--subdomain", "demo").wait(10) == 1
         assert start("http", "1", *TO, "--subdomain", "No_Good").wait(10) == 2
-        assert start("http", "1", *TO, login="ann:short").wait(10) == 2
+        assert start("http", "1", *TO, HEMO_BASIC_AUTH="ann:short").wait(10) == 2
+        assert start("http", "1", *TO, HEMO_BASIC_AUTH="").wait(10) == 2
+        assert start("http", "1", *TO, "--basic-auth", "").wait(10) == 2
         assert start("http", "http://localhost:1", *TO).wait(10) == 2
         assert start(*RELAY, token="short").wait(10) == 2
 

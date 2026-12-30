@@ -37,7 +37,7 @@ pub struct NameArgs {
     @cli.Command(help: "Subdomain to ask for; random when left out")
     subdomain: str = ""
     @cli.Command(env: "HEMO_BASIC_AUTH", help: "Ask visitors for this USER:PASSWORD")
-    basic_auth: str = ""
+    basic_auth: Option<str> = .None
     @cli.Command(help: "Host header your service gets; 'rewrite' sends its own address")
     host_header: str = ""
     @cli.Command(help: "Port of the local inspector page; 0 turns it off")
@@ -196,8 +196,10 @@ fn dispatch(c: Command) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, 
             config.name = n.subdomain.clone()
             config.inspect_port = n.inspect_port
             config.host_header = host_header(n.host_header, config.local())?
-            if n.basic_auth.len() > 0 { check_login(n.basic_auth)? }
-            config.login = n.basic_auth.clone()
+            if n.basic_auth is .Some(login) {
+                check_login(login)?
+                config.login = login.clone()
+            }
             connect(move config)?
         }
         .Tcp(a, p) => {

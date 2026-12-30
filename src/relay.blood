@@ -388,7 +388,7 @@ fn introduce(r: Relay, i: u64, head: hemo.http1.RequestHead, bytes: [u8]) -> std
         put.push_bytes(bytes[head.host.from..head.host.to])
         put.push_str("\r\n")
     }
-    hemo.http1.rewrite(bytes, head.end, put, { name => !proxied && tells_origin(name) })?
+    hemo.http1.rewrite(bytes, head.end, put, { name => tells_origin(name) && (!proxied || std.bytes.find_byte(name, 0, name.len(), '_') < name.len()) })?
 }
 
 fn route(mut r: Relay, i: u64, head: hemo.http1.RequestHead, rx: std.bytes.Bytes, now: u64) {
