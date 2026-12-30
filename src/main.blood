@@ -2,6 +2,7 @@ namespace shunt
 
 const FOREVER: u64 = 3_600_000_000_000
 const CONTROL_PORT: u16 = 7835
+const MAX_DOMAIN: u64 = 189
 
 @derive(cli.Command)
 pub struct ServerArgs {
@@ -83,6 +84,7 @@ fn port_range(text: str) -> (u16, u16) fails { BadFlag } {
 fn relay_config(a: ServerArgs, token: str) -> shunt.relay.Config fails { BadFlag } {
     if token.len() < shunt.auth.MIN_TOKEN { fail BadFlag { why: "the token needs ${shunt.auth.MIN_TOKEN} characters or more" } }
     let domain = std.text.ascii_lower_str(a.domain)
+    if domain.len() > MAX_DOMAIN { fail BadFlag { why: "the domain is longer than $MAX_DOMAIN characters" } }
     for label in domain.split(".") {
         if !shunt.http1.valid_label(label) { fail BadFlag { why: "${a.domain} is not a domain" } }
     }

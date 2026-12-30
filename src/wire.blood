@@ -28,9 +28,7 @@ pub enum Reason {
     NameTaken
     NameInvalid
     PortUnavailable
-    KindDisabled
     Full
-    Protocol
 }
 
 @derive(Copy, Eq, Show)
@@ -39,7 +37,6 @@ pub enum ResetCode {
     Refused
     Unreachable
     BadMessage
-    Timeout
 }
 
 @derive(Eq, Show)
@@ -80,8 +77,8 @@ const T_PING: u8 = 10
 const T_PONG: u8 = 11
 
 const KINDS: [Kind; 2] = [.Http, .Tcp]
-const REASONS: [Reason; 8] = [.Version, .Auth, .NameTaken, .NameInvalid, .PortUnavailable, .KindDisabled, .Full, .Protocol]
-const RESETS: [ResetCode; 5] = [.Cancelled, .Refused, .Unreachable, .BadMessage, .Timeout]
+const REASONS: [Reason; 6] = [.Version, .Auth, .NameTaken, .NameInvalid, .PortUnavailable, .Full]
+const RESETS: [ResetCode; 4] = [.Cancelled, .Refused, .Unreachable, .BadMessage]
 
 fn kind_byte(k: Kind) -> u8 {
     match k {
@@ -97,9 +94,7 @@ fn reason_byte(r: Reason) -> u8 {
         .NameTaken => 2
         .NameInvalid => 3
         .PortUnavailable => 4
-        .KindDisabled => 5
-        .Full => 6
-        .Protocol => 7
+        .Full => 5
     }
 }
 
@@ -109,7 +104,6 @@ fn reset_byte(c: ResetCode) -> u8 {
         .Refused => 1
         .Unreachable => 2
         .BadMessage => 3
-        .Timeout => 4
     }
 }
 
