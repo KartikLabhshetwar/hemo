@@ -1,0 +1,245 @@
+namespace shunt.socks
+
+const READ_CHUNK: u64 = 65536
+const COMPACT_AT: u64 = 262144
+const KEEP_CAPACITY: u64 = 32768
+
+pub struct Sock {
+    pub fd: i32 = -1
+    pub gen: u32 = 0
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub connecting: bool = false
+    pub can_read: bool = false
+    pub can_write: bool = false
+    pub ended: bool = false
+    pub broken: bool = false
+    pub finishing: bool = false
+    pub shut: bool = false
+    pub queued: bool = false
+}
+
+/// Every socket of one reactor, addressed by slot; a slot is reused only under a new generation.
+pub struct Socks {
+    poll: std.sys.Poller
+    pub slots: Vec<Sock>
+    vacant: Vec<u64>
+    events: Vec<std.sys.PollEvent>
+    queue: std.VecDeque<u64>
+    pub live: u64
+}
+
+fn blank() -> Sock { Sock { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
+
+pub fn Socks.open() -> Socks needs { std.sys.Poll } fails { std.sys.IoError } {
+    Socks { poll: std.sys.Poll.open()?, slots: [], vacant: [], events: [], queue: std.VecDeque.new(), live: 0 }
+}
+
+pub fn Socks.is_open(s: Socks, i: u64) -> bool { s.slots[i].fd >= 0 }
+
+pub fn Socks.backlog(s: Socks, i: u64) -> u64 { s.slots[i].tx.len() - s.slots[i].sent }
+
+fn close_raw(fd: i32) needs { std.sys.Net } {
+    let owned = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move owned)
+}
+
+fn adopt(mut s: Socks, fd: i32, connecting: bool, listening: bool) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let i = if s.vacant.len() > 0 { s.vacant.pop() ?? 0 } else {
+        s.slots.push(blank())
+        s.slots.len() - 1
+    }
+    let gen = (s.slots[i].gen + 1) & 0x3fff_ffff
+    let queued = s.slots[i].queued
+    s.slots[i] = Sock { fd, gen, connecting, queued, ..blank() }
+    let interest = std.sys.Interest.of(.Readable).with(.Edge)
+    if !listening { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: (gen.to_u64() << 32) | i }
+    try { std.sys.Poll.register(mut s.poll, fd, token, interest)? } catch {
+        e => {
+            close_raw(fd)
+            s.slots[i].fd = -1
+            s.vacant.push(i)
+            fail e
+        }
+    }
+    s.live += 1
+    i
+}
+
+pub fn Socks.listen(mut s: Socks, addr: std.sys.SocketAddr) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    let ready: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch { e => .Some(e) }
+    let raw = std.os.into_raw(move fd)
+    if ready is .Some(e) {
+        close_raw(raw)
+        fail e
+    }
+    adopt(mut s, raw, false, true)?
+}
+
+pub fn Socks.port(s: Socks, i: u64) -> u16 needs { std.sys.Net } {
+    let fd = std.os.from_raw(s.slots[i].fd)
+    let port = std.sys.Net.local_port(fd) ?? 0
+    let _ = std.os.into_raw(move fd)
+    port
+}
+
+/// The next waiting connection, or `None` once the listener is drained or out of descriptors.
+pub fn Socks.accept(mut s: Socks, listener: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    if !s.slots[listener].can_read { return .None }
+    let l = std.os.from_raw(s.slots[listener].fd)
+    let got: Result<i32, std.sys.IoError> = try {
+        let peer = std.sys.Net.accept_nonblocking(l)?
+        .Ok(std.os.into_raw(move peer))
+    } catch { e => .Err(e) }
+    let _ = std.os.into_raw(move l)
+    match got {
+        .Ok(raw) => {
+            let i = adopt(mut s, raw, false, false) ?? return .None
+            .Some(i)
+        }
+        .Err(e) => {
+            if e.kind is .WouldBlock { s.slots[listener].can_read = false }
+            .None
+        }
+    }
+}
+
+pub fn Socks.dial(mut s: Socks, addr: std.sys.SocketAddr) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    match move std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => adopt(mut s, std.os.into_raw(move fd), false, false)?
+        .InProgress { fd } => adopt(mut s, std.os.into_raw(move fd), true, false)?
+    }
+}
+
+/// Queues slot `i` to be pumped again in this turn or the next.
+pub fn Socks.touch(mut s: Socks, i: u64) {
+    if s.slots[i].queued { return }
+    s.slots[i].queued = true
+    s.queue.push_back(i)
+}
+
+pub fn Socks.queued(s: Socks) -> u64 { s.queue.len() }
+
+pub fn Socks.next(mut s: Socks) -> Option<u64> {
+    let i = s.queue.pop_front() ?? return .None
+    s.slots[i].queued = false
+    .Some(i)
+}
+
+/// Waits for readiness and queues every slot that became ready.
+pub fn Socks.wait(mut s: Socks, max_ns: u64) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let timeout: u64 = if s.queue.len() > 0 { 0 } else { max_ns }
+    let events = std.mem.take(mut s.events)
+    let _ = std.sys.Poll.wait(mut s.poll, mut events, .Some(timeout))?
+    for ev in events {
+        let i = ev.token.raw & 0xffff_ffff
+        let gen = (ev.token.raw >> 32).to_u32()
+        if i >= s.slots.len() || s.slots[i].gen != gen || s.slots[i].fd < 0 { continue }
+        if ev.readable || ev.hangup || ev.error { s.slots[i].can_read = true }
+        if ev.writable || ev.hangup || ev.error {
+            if s.slots[i].connecting { finish_dial(mut s, i) }
+            s.slots[i].can_write = true
+        }
+        s.touch(i)
+    }
+    s.events = move events
+}
+
+fn finish_dial(mut s: Socks, i: u64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(s.slots[i].fd)
+    let ok = try {
+        std.sys.Net.connect_finish(fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    s.slots[i].connecting = false
+    if !ok { s.slots[i].broken = true }
+}
+
+/// Reads until `rx` holds `cap` bytes, the socket is drained, or the peer ends.
+pub fn Socks.fill(mut s: Socks, i: u64, cap: u64) needs { std.sys.Net } {
+    if s.slots[i].connecting || s.slots[i].broken || s.slots[i].fd < 0 { return }
+    let fd = std.os.from_raw(s.slots[i].fd)
+    while s.slots[i].can_read && !s.slots[i].ended && s.slots[i].rx.len() < cap {
+        let want = std.num.min(READ_CHUNK, cap - s.slots[i].rx.len())
+        try {
+            let n = std.sys.Net.recv_upto(fd, mut s.slots[i].rx, want)?
+            if n == 0 { s.slots[i].ended = true }
+        } catch {
+            e => match e.kind {
+                .WouldBlock => { s.slots[i].can_read = false }
+                .Other(code) if code == std.os.EINTR => {}
+                _ => {
+                    s.slots[i].can_read = false
+                    s.slots[i].broken = true
+                }
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Writes queued bytes until the socket is full and answers how many went out.
+pub fn Socks.flush(mut s: Socks, i: u64) -> u64 needs { std.sys.Net } {
+    if s.slots[i].connecting || s.slots[i].broken || s.slots[i].fd < 0 { return 0 }
+    let fd = std.os.from_raw(s.slots[i].fd)
+    let start = s.slots[i].sent
+    while s.slots[i].can_write && s.slots[i].sent < s.slots[i].tx.len() {
+        try {
+            s.slots[i].sent += std.sys.Net.send_from(fd, s.slots[i].tx, s.slots[i].sent)?
+        } catch {
+            e => match e.kind {
+                .WouldBlock => { s.slots[i].can_write = false }
+                .Other(code) if code == std.os.EINTR => {}
+                _ => {
+                    s.slots[i].can_write = false
+                    s.slots[i].broken = true
+                }
+            }
+        }
+    }
+    let wrote = s.slots[i].sent - start
+    if s.slots[i].sent == s.slots[i].tx.len() {
+        s.slots[i].tx.clear()
+        s.slots[i].sent = 0
+        if s.slots[i].finishing && !s.slots[i].shut {
+            std.sys.Net.shutdown_write(fd) ?? ()
+            s.slots[i].shut = true
+        }
+    } else if s.slots[i].sent >= COMPACT_AT {
+        s.slots[i].tx.consume(s.slots[i].sent)
+        s.slots[i].sent = 0
+    }
+    let _ = std.os.into_raw(move fd)
+    wrote
+}
+
+/// Drops buffers an idle connection no longer needs.
+pub fn Socks.rest(mut s: Socks, i: u64) {
+    if s.slots[i].rx.len() == 0 && s.slots[i].rx.cap() > KEEP_CAPACITY { s.slots[i].rx = std.bytes.Bytes.new() }
+    if s.slots[i].tx.len() == 0 && s.slots[i].tx.cap() > KEEP_CAPACITY { s.slots[i].tx = std.bytes.Bytes.new() }
+}
+
+pub fn Socks.close(mut s: Socks, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = s.slots[i].fd
+    if fd < 0 { return }
+    std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+    close_raw(fd)
+    s.slots[i].fd = -1
+    s.slots[i].rx = std.bytes.Bytes.new()
+    s.slots[i].tx = std.bytes.Bytes.new()
+    s.slots[i].sent = 0
+    s.vacant.push(i)
+    s.live -= 1
+}
+
+pub fn Socks.shutdown(mut s: Socks) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..s.slots.len() { s.close(i) }
+    std.sys.Poll.close(mut s.poll) ?? ()
+}

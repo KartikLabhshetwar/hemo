@@ -1,0 +1,95 @@
+namespace shunt.flow
+
+pub const LINK_HIGH: u64 = 1048576
+pub const LINK_LOW: u64 = 262144
+pub const PING_EVERY: u64 = 15_000_000_000
+pub const LINK_SILENCE: u64 = 45_000_000_000
+pub const HANDSHAKE_LIMIT: u64 = 10_000_000_000
+
+/// One side of a tunnel stream: what it may still send and what it still owes the peer in credit.
+pub struct Flow {
+    pub link: u64
+    pub stream: u32
+    pub window: u64
+    pub budget: u64
+    pub owed: u64
+    pub sent_end: bool
+    pub got_end: bool
+    pub blocked: bool
+}
+
+pub fn Flow.new(link: u64, stream: u32) -> Flow {
+    Flow {
+        link,
+        stream,
+        window: shunt.wire.WINDOW,
+        budget: shunt.wire.WINDOW,
+        owed: 0,
+        sent_end: false,
+        got_end: false,
+        blocked: false,
+    }
+}
+
+pub fn Flow.room(f: Flow, s: shunt.socks.Socks) -> u64 {
+    let backlog = s.backlog(f.link)
+    if backlog >= LINK_HIGH { 0 } else { std.num.min(f.window, LINK_HIGH - backlog) }
+}
+
+/// Sends `bytes` as DATA frames; the caller keeps within the peer's window.
+pub fn Flow.send(mut f: Flow, mut s: shunt.socks.Socks, bytes: [u8]) requires bytes.len <= f.window {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.num.min(bytes.len() - at, shunt.wire.MAX_PAYLOAD)
+        shunt.wire.push_data(mut s.slots[f.link].tx, f.stream, bytes[at..at + n])
+        at += n
+    }
+    f.window -= bytes.len()
+    s.touch(f.link)
+}
+
+pub fn Flow.finish(mut f: Flow, mut s: shunt.socks.Socks) {
+    if f.sent_end { return }
+    f.sent_end = true
+    shunt.wire.push(mut s.slots[f.link].tx, .End(f.stream))
+    s.touch(f.link)
+}
+
+pub fn Flow.reset(mut f: Flow, mut s: shunt.socks.Socks, code: shunt.wire.ResetCode) {
+    shunt.wire.push(mut s.slots[f.link].tx, .Reset { stream: f.stream, code })
+    f.sent_end = true
+    f.got_end = true
+    s.touch(f.link)
+}
+
+/// Accounts for `n` arriving bytes; a peer that overruns its credit is refused.
+pub fn Flow.receive(mut f: Flow, n: u64) fails { shunt.wire.BadFrame } {
+    if f.got_end || n > f.budget { fail shunt.wire.BadFrame {} }
+    f.budget -= n
+}
+
+/// Returns credit for `n` bytes that have left this process.
+pub fn Flow.consumed(mut f: Flow, mut s: shunt.socks.Socks, n: u64) {
+    f.owed += n
+    if f.owed < shunt.wire.WINDOW / 2 || f.got_end { return }
+    shunt.wire.push(mut s.slots[f.link].tx, .Window { stream: f.stream, credit: f.owed.to_u32() })
+    f.budget += f.owed
+    f.owed = 0
+    s.touch(f.link)
+}
+
+pub fn Flow.credit(mut f: Flow, n: u32) fails { shunt.wire.BadFrame } {
+    f.window += n.to_u64()
+    if f.window > shunt.wire.WINDOW { fail shunt.wire.BadFrame {} }
+}
+
+/// Keeps a link honest: pings when due and reports a peer that has gone silent.
+pub fn heartbeat(mut s: shunt.socks.Socks, link: u64, now: u64, heard_at: u64, mut pinged_at: u64) -> bool {
+    if now - heard_at > LINK_SILENCE { return false }
+    if now - pinged_at >= PING_EVERY {
+        pinged_at = now
+        shunt.wire.push(mut s.slots[link].tx, .Ping(now))
+        s.touch(link)
+    }
+    true
+}
