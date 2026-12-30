@@ -20,7 +20,7 @@ export HEMO_BASIC_AUTH='ann:a long password'
 hemo http 3000
 ```
 
-Browsers then ask visitors for the user name and the password, which needs 8 characters or more. Everyone else gets a 401, and their requests never reach your service. The client prints `with a password` next to the URL when this is on.
+Browsers then ask visitors for the user name and the password, which needs 8 characters or more. An empty value is an error, so a missing variable cannot leave the tunnel open. Everyone else gets a 401, and their requests never reach your service. The client prints `with a password` next to the URL when this is on.
 
 The client checks the password, so the relay does not need to know it. `--basic-auth` does the same, but other users of your machine can see it in the list of processes.
 
@@ -45,7 +45,7 @@ hemo http 192.168.1.20:8080
 hemo http web:80
 ```
 
-The client connects to that address instead of `localhost`. If a container moves to a new address, the client looks its name up again after the first request that fails. The connection to the other machine is plain HTTP.
+The client connects to that address instead of `localhost`. If a container moves to a new address, the client looks its name up again after a request fails, at most every 10 seconds. The connection to the other machine is plain HTTP.
 
 ## Inspect and replay requests
 
@@ -69,7 +69,7 @@ Your service sees every connection arrive from the client. These headers say whe
 
 Who sets them depends on the relay:
 
-- **Behind a proxy**, the relay passes on what the proxy says and adds what is missing. Caddy sets all three. The relay assumes a proxy when it runs with `--https`, or when `--http` is an address on its own machine, as it is by default.
+- **Behind a proxy**, the relay passes on what the proxy says and adds what is missing. Caddy sets all three, but it passes on `Forwarded` and `X-Real-IP` from the visitor, so do not trust those. The relay assumes a proxy when it runs with `--https`, or when `--http` is an address on its own machine, as it is by default.
 - **Open to the internet**, the relay sets them itself. It removes every `X-Forwarded-` header, `Forwarded` and `X-Real-IP` that a visitor sends, so nobody can pretend to come from another address.
 
-If the proxy runs on another machine or in another container, start the relay with `--https`, or it treats the proxy as the visitor. Without a proxy, `X-Forwarded-For` is left out for visitors who use IPv6, because Blood cannot tell their address yet.
+If the proxy runs on another machine or in another container, start the relay with `--https`, or it treats the proxy as the visitor. Without a proxy, `X-Forwarded-For` needs an IPv4 address in `--http`, such as `0.0.0.0:80`. On an IPv6 address it is left out, because Blood cannot tell who connects there yet.

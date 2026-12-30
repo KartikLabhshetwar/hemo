@@ -412,7 +412,7 @@ test "a client reaches a service on another machine by name, wherever it moves" 
         w.agents[0].targets = [std.sys.SocketAddr.parse("127.0.0.9:1")?]
         let lost = ask(mut w, "/", "demo")?
         assert lost.starts_with("HTTP/1.1 502 ") && !lost.contains("web")
-        assert !wait_for(mut w, 2 * SECOND, { _ => false })?
+        assert !wait_for(mut w, 11 * SECOND, { _ => false })?
         assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 200 ")
     }
 }
@@ -624,6 +624,7 @@ test "a relay behind a proxy keeps what the proxy says and adds what is missing"
         w.relay.config.http_addr = std.sys.SocketAddr.unspecified(80)
         let kept = asked_with(mut w, "X-Forwarded-For: 198.51.100.7\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: app.test\r\n")?
         assert kept.contains("X-Forwarded-For: 198.51.100.7\r\n") && kept.contains("X-Forwarded-Host: app.test\r\n")
+        assert !asked_with(mut w, "X_Forwarded_For: 6.6.6.6\r\n")?.contains("6.6.6.6")
         assert !kept.contains("203.0.113.9") && !kept.contains("X-Forwarded-Host: demo")
         assert asked_with(mut w, "")?.contains("\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: demo.tunnel.test\r\n")
     }

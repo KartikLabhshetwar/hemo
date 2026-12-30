@@ -12,6 +12,7 @@ const PUMPS_PER_TURN: u64 = 1024
 const INSPECT_PORTS: u16 = 10
 const BROWSER_LIMIT: u64 = 5 * SECOND
 const CONNECT_LIMIT: u64 = 10 * SECOND
+const LOOKUP_EVERY: u64 = 10 * SECOND
 const PENDING: u64 = std.u64.MAX
 
 pub struct Config {
@@ -75,6 +76,7 @@ pub struct Agent {
     pub address: str
     targets: Vec<std.sys.SocketAddr>
     targets_stale: bool
+    next_lookup: u64
     roles: Vec<Role>
     legs: Vec<Leg>
     spares: Vec<u64>
@@ -133,6 +135,7 @@ pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Net, std.sys.Pol
         address: "",
         targets: [],
         targets_stale: true,
+        next_lookup: 0,
         roles: [],
         legs: [],
         spares: [],
@@ -822,16 +825,17 @@ fn left_unread(a: Agent, i: u64, now: u64) -> bool {
 /// Whether a connection to the service got no answer at all, as when its machine is off.
 fn hangs(a: Agent, i: u64, now: u64) -> bool { a.socks.slots[i].connecting && now - a.legs[i].wrote_at > CONNECT_LIMIT }
 
-/// Looks the service up again after it could not be reached, because a container may have moved.
-fn find_service(mut a: Agent) needs { std.sys.Dns } {
-    if !a.targets_stale { return }
+/// Looks the service up again after it could not be reached, but rarely, because a lookup holds up everything else.
+fn find_service(mut a: Agent, now: u64) needs { std.sys.Dns } {
+    if !a.targets_stale || now < a.next_lookup { return }
     a.targets_stale = false
+    a.next_lookup = now + LOOKUP_EVERY
     let found = resolve(a.config.local_host, a.config.local_port)
     if found.len() > 0 { a.targets = move found } else { a.notices.push("cannot find ${a.config.local_host}") }
 }
 
 fn tick(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
-    find_service(mut a)
+    find_service(mut a, now)
     for i in 0..a.roles.len() {
         match a.roles[i] {
             .Spare(until) if now >= until => drop_spare(mut a, i)
