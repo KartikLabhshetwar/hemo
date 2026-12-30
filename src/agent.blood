@@ -1,0 +1,677 @@
+namespace shunt.agent
+
+const SECOND: u64 = 1_000_000_000
+const BACKOFF_FIRST: u64 = SECOND
+const BACKOFF_MOST: u64 = 30 * SECOND
+const SPARE_LIMIT: u64 = 2 * SECOND
+const MAX_SPARES: u64 = 64
+const MAX_STREAMS: u64 = 1024
+const LEG_RX: u64 = 65536
+const LINK_RX: u64 = 262144
+const PUMPS_PER_TURN: u64 = 1024
+const PENDING: u64 = std.u64.MAX
+
+pub struct Config {
+    pub relay_host: str
+    pub relay_port: u16
+    pub token: str
+    pub kind: shunt.wire.Kind = .Http
+    pub local_port: u16
+    pub name: str = ""
+    pub remote_port: u16 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Waiting { until: u64 }
+    Dialing
+    Greeting
+    Binding
+    Live
+    Stopped
+}
+
+@derive(Copy, Eq, Show)
+enum Role {
+    Vacant
+    Link
+    Leg
+    Spare { until: u64 }
+}
+
+struct Leg {
+    flow: shunt.flow.Flow
+    raw: bool
+    v6: bool
+    connected: bool
+    asked: shunt.http1.Body
+    answer: shunt.http1.Body
+    awaiting_head: bool
+    to_head: bool
+    upgrading: bool
+    keep_alive: bool
+    scanned: u64
+    status: u16
+    started_at: u64
+    line: str
+    again: std.bytes.Bytes
+}
+
+pub struct Agent {
+    config: Config
+    pub socks: shunt.socks.Socks
+    pub state: State
+    pub address: str
+    roles: Vec<Role>
+    legs: Vec<Leg>
+    spares: Vec<u64>
+    link: u64
+    streams: Map<u32, u64>
+    last_stream: u32
+    server_nonce: Vec<u8>
+    client_nonce: Vec<u8>
+    session: Vec<u8>
+    failures: u64
+    was_live: bool
+    since: u64
+    heard_at: u64
+    pinged_at: u64
+    starved: bool
+    next_tick: u64
+    pub notices: Vec<str>
+}
+
+fn blank_leg(now: u64) -> Leg {
+    Leg {
+        flow: shunt.flow.Flow.new(0, 0),
+        raw: false,
+        v6: false,
+        connected: false,
+        asked: .Done,
+        answer: .Done,
+        awaiting_head: false,
+        to_head: false,
+        upgrading: false,
+        keep_alive: false,
+        scanned: 0,
+        status: 0,
+        started_at: now,
+        line: "",
+        again: std.bytes.Bytes.new(),
+    }
+}
+
+fn fresh_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Random.bytes(n) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+}
+
+pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let session = fresh_bytes(shunt.wire.SESSION_LEN)?
+    Agent {
+        config,
+        socks: shunt.socks.Socks.open()?,
+        state: .Waiting(0),
+        address: "",
+        roles: [],
+        legs: [],
+        spares: [],
+        link: 0,
+        streams: Map.new(),
+        last_stream: 0,
+        server_nonce: [],
+        client_nonce: [],
+        session,
+        failures: 0,
+        was_live: false,
+        since: 0,
+        heard_at: 0,
+        pinged_at: 0,
+        starved: false,
+        next_tick: 0,
+        notices: [],
+    }
+}
+
+pub fn Agent.close(mut a: Agent) needs { std.sys.Net, std.sys.Poll } { a.socks.shutdown() }
+
+fn set_role(mut a: Agent, i: u64, role: Role) {
+    while a.roles.len() <= i {
+        a.roles.push(.Vacant)
+        a.legs.push(blank_leg(0))
+    }
+    a.roles[i] = role
+}
+
+/// Waits at most `max_ns` for work, then does all of it that can be done without blocking.
+pub fn Agent.turn(mut a: Agent, max_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let before = std.sys.Clock.now()
+    if a.state is .Waiting(until) && before >= until { dial_relay(mut a, before)? }
+    let wake = if a.state is .Waiting(until) { std.num.min(until, a.next_tick) } else { a.next_tick }
+    a.socks.wait(std.num.min(max_ns, wake.saturating_sub(before)))?
+    let now = std.sys.Clock.now()
+    for _ in 0..PUMPS_PER_TURN {
+        let i = a.socks.next() ?? break
+        if a.socks.is_open(i) { pump(mut a, i, now)? }
+    }
+    if now >= a.next_tick {
+        tick(mut a, now)?
+        a.next_tick = now + SECOND
+    }
+}
+
+fn pump(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    match a.roles[i] {
+        .Vacant => {}
+        .Link => pump_link(mut a, now)?
+        .Leg => pump_leg(mut a, i, now)
+        .Spare { .. } => {
+            a.socks.fill(i, 1)
+            if a.socks.slots[i].ended || a.socks.slots[i].broken || a.socks.slots[i].rx.len() > 0 { drop_spare(mut a, i) }
+        }
+    }
+}
+
+fn has_link(a: Agent) -> bool { !(a.state is .Stopped | .Waiting { .. }) }
+
+fn resolve(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let literal: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch { std.Malformed { .. } => .None }
+    if literal is .Some(_) { return literal }
+    let hosts = std.sys.Dns.resolve(host) ?? return .None
+    let addrs = std.sys.SocketAddr.from_dns(hosts, port) ?? return .None
+    for x in addrs {
+        if x.is_v4() { return .Some(x) }
+    }
+    addrs.get_cloned(0)
+}
+
+fn dial_relay(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let .Some(addr) = resolve(a.config.relay_host, a.config.relay_port) else {
+        wait_again(mut a, now, "cannot find ${a.config.relay_host}")?
+        return
+    }
+    let dialed: Option<u64> = try { .Some(a.socks.dial(addr)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(i) = dialed else {
+        wait_again(mut a, now, "cannot reach ${a.config.relay_host}:${a.config.relay_port}")?
+        return
+    }
+    set_role(mut a, i, .Link)
+    a.link = i
+    a.state = .Dialing
+    a.since = now
+    a.socks.touch(i)
+}
+
+fn wait_again(mut a: Agent, now: u64, why: str) needs { std.sys.Random } fails { std.sys.IoError } {
+    let base = std.num.min(BACKOFF_FIRST << std.num.min(a.failures, 5), BACKOFF_MOST)
+    let roll = std.bytes.load_u16_be(fresh_bytes(2)?, 0).to_u64()
+    let delay = base / 2 + (base / 2) * roll / 65535
+    a.failures += 1
+    a.state = .Waiting(now + delay)
+    a.notices.push("$why, retrying in ${(delay + 999_999_999) / SECOND}s")
+}
+
+fn lose_link(mut a: Agent, now: u64, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    drop_link(mut a)
+    wait_again(mut a, now, why)?
+}
+
+fn drop_link(mut a: Agent) needs { std.sys.Net, std.sys.Poll } {
+    for i in a.streams.values_view().to_vec() {
+        if i != PENDING { drop_socket(mut a, i) }
+    }
+    a.streams = Map.new()
+    a.last_stream = 0
+    a.starved = false
+    drop_socket(mut a, a.link)
+}
+
+fn stop(mut a: Agent, why: str) needs { std.sys.Net, std.sys.Poll } {
+    a.notices.push(why.clone())
+    drop_link(mut a)
+    a.state = .Stopped
+}
+
+fn drop_socket(mut a: Agent, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    a.roles[i] = .Vacant
+    a.socks.close(i)
+}
+
+fn drop_spare(mut a: Agent, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    a.spares.retain { s => s != i }
+    drop_socket(mut a, i)
+}
+
+fn pump_link(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let link = a.link
+    if a.socks.slots[link].connecting { return }
+    if a.state == .Dialing && !a.socks.slots[link].broken {
+        shunt.wire.push_preface(mut a.socks.slots[link].tx)
+        a.state = .Greeting
+    }
+    a.socks.fill(link, LINK_RX)
+    let rx = std.mem.replace(mut a.socks.slots[link].rx, std.bytes.Bytes.new())
+    if rx.len() > 0 { a.heard_at = now }
+    let used = read_frames(mut a, rx, now)?
+    if !has_link(a) { return }
+    let .Some(n) = used else {
+        lose_link(mut a, now, "the relay broke the protocol")?
+        return
+    }
+    rx.consume(n)
+    a.socks.slots[link].rx = move rx
+    let _ = a.socks.flush(link)
+    if a.socks.slots[link].broken || a.socks.slots[link].ended {
+        let why = if a.state == .Live { "lost the relay" } else { "cannot reach ${a.config.relay_host}:${a.config.relay_port}" }
+        lose_link(mut a, now, why)?
+        return
+    }
+    if n > 0 && a.socks.slots[link].can_read { a.socks.touch(link) }
+    if a.starved && a.socks.backlog(link) <= shunt.flow.LINK_LOW {
+        a.starved = false
+        for i in a.streams.values_view().to_vec() {
+            if i != PENDING && a.legs[i].flow.blocked { a.socks.touch(i) }
+        }
+    }
+}
+
+/// How many bytes of `rx` were handled, or `None` when the relay broke the protocol.
+fn read_frames(mut a: Agent, rx: std.bytes.Bytes, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let bytes = rx.view_of()
+    let at: u64 = 0
+    try {
+        while has_link(a) {
+            let .Some(h) = shunt.wire.read_header(bytes[at..])? else { break }
+            let from = at + shunt.wire.HEADER_LEN
+            if bytes.len() - from < h.len { break }
+            let body = bytes[from..from + h.len]
+            at = from + h.len
+            if h.tag == shunt.wire.T_DATA && a.state == .Live { deliver(mut a, h.stream, body, now)? } else { on_frame(mut a, shunt.wire.decode(h, body)?, now)? }
+        }
+        .Some(at)
+    } catch {
+        shunt.wire.BadFrame {} => .None
+        _ => ?
+    }
+}
+
+fn on_frame(mut a: Agent, move frame: shunt.wire.Frame, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { shunt.wire.BadFrame, std.sys.IoError } {
+    match move frame {
+        .Hello(nonce) if a.state == .Greeting => {
+            a.server_nonce = nonce
+            send_bind(mut a)?
+        }
+        .Ready { proof, address } if a.state == .Binding => on_ready(mut a, proof, address, now)
+        .Reject { reason, message } if a.state is .Greeting | .Binding => on_reject(mut a, reason, message, now)?
+        .Open(stream) if a.state == .Live => {
+            if stream <= a.last_stream { fail shunt.wire.BadFrame {} }
+            a.last_stream = stream
+            if a.streams.len() >= MAX_STREAMS {
+                let flow = shunt.flow.Flow.new(a.link, stream)
+                flow.reset(mut a.socks, .Refused)
+                return
+            }
+            a.streams.insert(stream, PENDING)
+            if a.config.kind == .Tcp { start_leg(mut a, stream, [], now) }
+        }
+        .End(stream) if a.state == .Live => {
+            if leg_of(a, stream)? is .Some(i) {
+                if a.legs[i].flow.got_end { fail shunt.wire.BadFrame {} }
+                a.legs[i].flow.got_end = true
+                if a.legs[i].raw { a.socks.slots[i].finishing = true }
+                a.socks.touch(i)
+            }
+        }
+        .Reset { stream, .. } if a.state == .Live => {
+            if leg_of(a, stream)? is .Some(i) { drop_socket(mut a, i) }
+            let _ = a.streams.remove(stream)
+        }
+        .Window { stream, credit } if a.state == .Live => {
+            if leg_of(a, stream)? is .Some(i) {
+                a.legs[i].flow.credit(credit)?
+                a.socks.touch(i)
+            }
+        }
+        .Ping(token) if a.state == .Live => {
+            shunt.wire.push(mut a.socks.slots[a.link].tx, .Pong(token))
+        }
+        .Pong(_) if a.state == .Live => {}
+        _ => fail shunt.wire.BadFrame {}
+    }
+}
+
+fn leg_of(a: Agent, stream: u32) -> Option<u64> fails { shunt.wire.BadFrame } {
+    if stream > a.last_stream { fail shunt.wire.BadFrame {} }
+    match a.streams.lookup(stream) {
+        .Some(i) if i != PENDING => .Some(i)
+        _ => .None
+    }
+}
+
+fn send_bind(mut a: Agent) needs { std.sys.Random } fails { std.sys.IoError } {
+    a.client_nonce = fresh_bytes(shunt.wire.NONCE_LEN)?
+    let claim = shunt.auth.Claim {
+        server_nonce: a.server_nonce.clone(),
+        client_nonce: a.client_nonce.clone(),
+        session: a.session.clone(),
+        kind: a.config.kind,
+        port: a.config.remote_port,
+        name: a.config.name.clone(),
+    }
+    let proof = shunt.auth.prove(a.config.token, claim)
+    shunt.wire.push(mut a.socks.slots[a.link].tx, .Bind {
+        nonce: claim.client_nonce,
+        session: claim.session,
+        proof,
+        kind: claim.kind,
+        port: claim.port,
+        name: claim.name,
+    })
+    a.state = .Binding
+}
+
+fn on_ready(mut a: Agent, proof: [u8], address: str, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !shunt.auth.verify_relay(a.config.token, a.server_nonce, a.client_nonce, address, proof) {
+        stop(mut a, "the relay could not prove that it knows the token")
+        return
+    }
+    keep_claim(mut a, address)
+    a.address = address.clone()
+    a.state = .Live
+    a.was_live = true
+    a.failures = 0
+    a.pinged_at = now
+    a.notices.push("$address -> localhost:${a.config.local_port}")
+}
+
+/// Remembers the assigned name or port so a reconnect asks for the same one.
+fn keep_claim(mut a: Agent, address: str) {
+    let bytes: [u8] = address
+    let start = std.bytes.find(bytes, 0, bytes.len(), b"://") + 3
+    if start >= bytes.len() { return }
+    match a.config.kind {
+        .Http => {
+            let dot = std.bytes.find_byte(bytes, start, bytes.len(), '.')
+            a.config.name = std.bytes.to_str(bytes[start..dot]) ?? ""
+        }
+        .Tcp => {
+            let colon = std.bytes.find_byte(bytes, start, bytes.len(), ':')
+            if colon + 1 < bytes.len() { a.config.remote_port = (std.num.parse_u64(address[colon + 1..]) ?? 0).to_u16() }
+        }
+    }
+}
+
+fn on_reject(mut a: Agent, reason: shunt.wire.Reason, message: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let worth_retrying = reason == .Full || (a.was_live && reason is .NameTaken | .PortUnavailable)
+    if worth_retrying { lose_link(mut a, now, "the relay refused: $message")? } else { stop(mut a, "the relay refused: $message") }
+}
+
+fn deliver(mut a: Agent, stream: u32, bytes: [u8], now: u64) needs { std.sys.Net, std.sys.Poll } fails { shunt.wire.BadFrame } {
+    if stream > a.last_stream { fail shunt.wire.BadFrame {} }
+    let .Some(i) = a.streams.lookup(stream) else { return }
+    if i == PENDING {
+        start_leg(mut a, stream, bytes, now)
+        return
+    }
+    a.legs[i].flow.receive(bytes.len())?
+    if !a.legs[i].raw {
+        let used = a.legs[i].asked.take(bytes) ?? 0
+        if used != bytes.len() { fail shunt.wire.BadFrame {} }
+    }
+    a.socks.slots[i].tx.push_bytes(bytes)
+    a.socks.touch(i)
+}
+
+fn connect_local(mut a: Agent, v6: bool) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let port = a.config.local_port
+    let addr = if v6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+    try { .Some(a.socks.dial(addr)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn printable(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_byte(if b >= ' ' && b <= '~' { b } else { '?' }) }
+    out.to_str() ?? ""
+}
+
+/// Attaches a local connection to `stream`; for HTTP `head` is the whole request head.
+fn start_leg(mut a: Agent, stream: u32, head: [u8], now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let leg = blank_leg(now)
+    leg.flow = shunt.flow.Flow.new(a.link, stream)
+    leg.raw = a.config.kind == .Tcp
+    if !leg.raw {
+        let parsed: Option<shunt.http1.RequestHead> = try {
+            let scanned: u64 = 0
+            match shunt.http1.head_end(head, mut scanned)? {
+                .Some(end) if end == head.len() => .Some(shunt.http1.parse_request(head, end)?)
+                _ => .None
+            }
+        } catch { shunt.http1.BadMessage { .. } => .None }
+        let .Some(h) = parsed else {
+            leg.flow.reset(mut a.socks, .BadMessage)
+            let _ = a.streams.remove(stream)
+            return
+        }
+        leg.asked = h.body
+        leg.awaiting_head = true
+        leg.to_head = h.is_head
+        leg.upgrading = h.upgrade
+        leg.keep_alive = h.keep_alive
+        leg.line = "${printable(head[h.method.from..h.method.to])} ${printable(head[h.target.from..h.target.to])}"
+        leg.flow.budget -= head.len()
+        while !h.upgrade && (try a.spares.pop()).ok() is .Some(i) {
+            a.socks.fill(i, 1)
+            if a.socks.slots[i].ended || a.socks.slots[i].broken || a.socks.slots[i].rx.len() > 0 {
+                drop_socket(mut a, i)
+                continue
+            }
+            leg.connected = true
+            let safe = head[0..h.method.to].eq(b"GET") || h.is_head
+            if safe && h.body is .Done { leg.again.push_bytes(head) }
+            seat(mut a, i, move leg, head)
+            return
+        }
+    }
+    let first = connect_local(mut a, false)
+    if first is .None {
+        leg.v6 = true
+        first = connect_local(mut a, true)
+    }
+    let .Some(i) = first else {
+        report_unreachable(mut a, mut leg, now)
+        return
+    }
+    seat(mut a, i, move leg, head)
+}
+
+fn seat(mut a: Agent, i: u64, move leg: Leg, pending: [u8]) {
+    set_role(mut a, i, .Leg)
+    a.streams.insert(leg.flow.stream, i)
+    a.legs[i] = move leg
+    a.socks.slots[i].tx.push_bytes(pending)
+    a.socks.touch(i)
+}
+
+fn report_unreachable(mut a: Agent, mut leg: Leg, now: u64) {
+    if leg.raw { leg.flow.reset(mut a.socks, .Unreachable) } else {
+        answer_for(mut a, mut leg, 502, "nothing is listening on localhost:${a.config.local_port}", now)
+    }
+    let _ = a.streams.remove(leg.flow.stream)
+}
+
+/// Answers a request in place of the local service.
+fn answer_for(mut a: Agent, mut leg: Leg, status: u16, text: str, now: u64) {
+    let page = std.bytes.Bytes.new()
+    let body = "shunt: $text\n"
+    shunt.http1.push_reply(mut page, status, "text/plain; charset=utf-8", body)
+    let split = page.len() - body.len()
+    leg.flow.send(mut a.socks, page.view_of()[0..split])
+    if !leg.to_head { leg.flow.send(mut a.socks, page.view_of()[split..]) }
+    leg.flow.finish(mut a.socks)
+    leg.status = status
+    log_request(mut a, leg, now)
+}
+
+fn log_request(mut a: Agent, leg: Leg, now: u64) {
+    a.notices.push("${leg.line} ${leg.status.to_u64()} ${(now - leg.started_at) / 1_000_000}ms")
+}
+
+/// Moves a leg whose connection never worked to a new socket, keeping the unsent request.
+fn move_leg(mut a: Agent, i: u64, v6: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let leg = std.mem.replace(mut a.legs[i], blank_leg(now))
+    let again = std.mem.take(mut leg.again)
+    let pending = if leg.connected { move again } else { std.mem.replace(mut a.socks.slots[i].tx, std.bytes.Bytes.new()) }
+    let finishing = a.socks.slots[i].finishing
+    leg.connected = false
+    leg.v6 = v6
+    drop_socket(mut a, i)
+    let .Some(j) = connect_local(mut a, v6) else {
+        report_unreachable(mut a, mut leg, now)
+        return
+    }
+    seat(mut a, j, move leg, pending)
+    a.socks.slots[j].finishing = finishing
+}
+
+fn end_leg(mut a: Agent, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _ = a.streams.remove(a.legs[i].flow.stream)
+    drop_socket(mut a, i)
+}
+
+fn fail_leg(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !a.legs[i].connected && !a.legs[i].v6 {
+        move_leg(mut a, i, true, now)
+        return
+    }
+    if a.legs[i].connected && a.legs[i].again.len() > 0 && a.legs[i].awaiting_head && a.socks.slots[i].rx.len() == 0 {
+        move_leg(mut a, i, false, now)
+        return
+    }
+    let leg = std.mem.replace(mut a.legs[i], blank_leg(now))
+    if !leg.connected { report_unreachable(mut a, mut leg, now) } else if !leg.raw && leg.awaiting_head {
+        answer_for(mut a, mut leg, 502, "localhost:${a.config.local_port} closed the connection without a valid response", now)
+    } else { leg.flow.reset(mut a.socks, .BadMessage) }
+    let _ = a.streams.remove(leg.flow.stream)
+    drop_socket(mut a, i)
+}
+
+fn pump_leg(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if a.socks.slots[i].connecting { return }
+    if !a.socks.slots[i].broken { a.legs[i].connected = true }
+    a.socks.fill(i, LEG_RX)
+    let wrote = a.socks.flush(i)
+    if wrote > 0 { a.legs[i].flow.consumed(mut a.socks, wrote) }
+    a.legs[i].flow.blocked = false
+    if a.legs[i].raw { pump_raw(mut a, i, now) } else { pump_answer(mut a, i, now) }
+}
+
+fn note_blocked(mut a: Agent, i: u64) {
+    a.legs[i].flow.blocked = true
+    a.starved = true
+}
+
+fn pump_raw(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if a.socks.slots[i].rx.len() > 0 {
+        let room = a.legs[i].flow.room(a.socks)
+        if room == 0 {
+            note_blocked(mut a, i)
+            return
+        }
+        let rx = std.mem.replace(mut a.socks.slots[i].rx, std.bytes.Bytes.new())
+        let n = std.num.min(room, rx.len())
+        a.legs[i].flow.send(mut a.socks, rx.view_of()[0..n])
+        rx.consume(n)
+        a.socks.slots[i].rx = move rx
+        a.socks.touch(i)
+        return
+    }
+    if a.socks.slots[i].broken {
+        fail_leg(mut a, i, now)
+        return
+    }
+    if a.socks.slots[i].ended { a.legs[i].flow.finish(mut a.socks) }
+    if a.legs[i].flow.sent_end && a.legs[i].flow.got_end && a.socks.slots[i].shut { end_leg(mut a, i) }
+}
+
+fn pump_answer(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let rx = std.mem.replace(mut a.socks.slots[i].rx, std.bytes.Bytes.new())
+    let good = forward_answer(mut a, i, mut rx) catch { shunt.http1.BadMessage { .. } => false }
+    a.socks.slots[i].rx = move rx
+    if a.legs[i].raw {
+        log_request(mut a, a.legs[i], now)
+        a.socks.touch(i)
+        return
+    }
+    let left = a.socks.slots[i].rx.len()
+    let gone = a.socks.slots[i].ended || a.socks.slots[i].broken
+    let open_ended = a.legs[i].answer is .UntilClose && a.socks.slots[i].ended && left == 0
+    if !a.legs[i].awaiting_head && (a.legs[i].answer is .Done || open_ended) {
+        a.legs[i].flow.finish(mut a.socks)
+        log_request(mut a, a.legs[i], now)
+        let idle = a.legs[i].asked is .Done && a.socks.backlog(i) == 0
+        if a.legs[i].keep_alive && idle && left == 0 && !gone && a.spares.len() < MAX_SPARES {
+            let _ = a.streams.remove(a.legs[i].flow.stream)
+            a.socks.rest(i)
+            a.roles[i] = .Spare(now + SPARE_LIMIT)
+            a.spares.push(i)
+        } else { end_leg(mut a, i) }
+        return
+    }
+    let stuck = gone && !a.legs[i].flow.blocked
+    if !good || stuck {
+        fail_leg(mut a, i, now)
+        return
+    }
+    if a.socks.slots[i].can_read && !a.legs[i].flow.blocked { a.socks.touch(i) }
+}
+
+/// Moves response bytes into the tunnel; false when they are not a response shunt can frame.
+fn forward_answer(mut a: Agent, i: u64, mut rx: std.bytes.Bytes) -> bool fails { shunt.http1.BadMessage } {
+    while rx.len() > 0 {
+        if !a.legs[i].awaiting_head && a.legs[i].answer is .Done { return true }
+        let room = a.legs[i].flow.room(a.socks)
+        if a.legs[i].awaiting_head {
+            let .Some(end) = shunt.http1.head_end(rx, mut a.legs[i].scanned)? else { return true }
+            if end > room {
+                note_blocked(mut a, i)
+                return true
+            }
+            let h = shunt.http1.parse_response(rx, end, a.legs[i].to_head, a.legs[i].upgrading)?
+            a.legs[i].flow.send(mut a.socks, rx.view_of()[0..end])
+            rx.consume(end)
+            a.legs[i].scanned = 0
+            if h.status < 200 && h.status != 101 { continue }
+            a.legs[i].awaiting_head = false
+            a.legs[i].status = h.status
+            a.legs[i].answer = h.body
+            if !h.keep_alive { a.legs[i].keep_alive = false }
+            if h.status == 101 {
+                a.legs[i].raw = true
+                return true
+            }
+            continue
+        }
+        if room == 0 {
+            note_blocked(mut a, i)
+            return true
+        }
+        let used = a.legs[i].answer.take(rx.view_of()[0..std.num.min(room, rx.len())])?
+        a.legs[i].flow.send(mut a.socks, rx.view_of()[0..used])
+        rx.consume(used)
+    }
+    true
+}
+
+fn tick(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    for i in 0..a.roles.len() {
+        if a.roles[i] is .Spare(until) && now >= until { drop_spare(mut a, i) }
+    }
+    match a.state {
+        .Live => {
+            if !shunt.flow.heartbeat(mut a.socks, a.link, now, a.heard_at, mut a.pinged_at) { lose_link(mut a, now, "the relay stopped answering")? }
+        }
+        .Dialing | .Greeting | .Binding => {
+            if now - a.since > shunt.flow.HANDSHAKE_LIMIT { lose_link(mut a, now, "the relay did not answer in time")? }
+        }
+        .Waiting { .. } | .Stopped => {}
+    }
+}

@@ -1,0 +1,176 @@
+namespace shunt
+
+const FOREVER: u64 = 3_600_000_000_000
+const CONTROL_PORT: u16 = 7835
+
+@derive(cli.Command)
+pub struct ServerArgs {
+    @cli.Command(env: "SHUNT_DOMAIN", help: "Domain whose subdomains become tunnels")
+    domain: str
+    @cli.Command(env: "SHUNT_TOKEN", help: "Shared token clients must know, 16 characters or more; generated when left out")
+    token: str = ""
+    @cli.Command(help: "Address for public HTTP traffic")
+    http: str = "127.0.0.1:8080"
+    @cli.Command(help: "Address for shunt clients; TCP tunnels listen on the same IP")
+    control: str = "0.0.0.0:7835"
+    @cli.Command(help: "Print https URLs, for a relay behind a TLS proxy")
+    https: bool
+    @cli.Command(help: "Public ports for TCP tunnels, as FIRST-LAST")
+    tcp_ports: str = "20000-20999"
+    @cli.Command(help: "Most open requests or connections per tunnel")
+    max_streams: u64 = 256
+}
+
+@derive(cli.Command)
+pub struct ClientArgs {
+    @cli.Command(positional: true, help: "Local port to expose")
+    port: u16
+    @cli.Command(short: "s", env: "SHUNT_SERVER", help: "Relay host, with an optional :port")
+    server: str = "localhost"
+    @cli.Command(short: "t", env: "SHUNT_TOKEN", help: "The relay's shared token")
+    token: str = ""
+}
+
+@derive(cli.Command)
+pub struct NameArgs {
+    @cli.Command(help: "Subdomain to ask for; random when left out")
+    subdomain: str = ""
+}
+
+@derive(cli.Command)
+pub struct RemoteArgs {
+    @cli.Command(help: "Public port to ask for; assigned when left out")
+    remote_port: u16 = 0
+}
+
+/// Expose a local port through a relay you host yourself.
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Run the public relay")
+    Server(ServerArgs)
+    @cli.Command(help: "Expose a local HTTP port at a public URL")
+    Http(ClientArgs, NameArgs)
+    @cli.Command(help: "Expose a local TCP port at a public port")
+    Tcp(ClientArgs, RemoteArgs)
+}
+
+@derive(Show)
+pub struct BadFlag {
+    why: str
+}
+
+fn address(text: str) -> std.sys.SocketAddr fails { BadFlag } {
+    std.sys.SocketAddr.parse(text) catch { std.Malformed { .. } => fail BadFlag { why: "$text is not an IP:PORT address" } }
+}
+
+fn port_number(text: str) -> u16 fails { BadFlag } {
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > 65535 { fail BadFlag { why: "$text is not a port" } }
+    n.to_u16()
+}
+
+fn port_range(text: str) -> (u16, u16) fails { BadFlag } {
+    let parts = text.split("-")
+    if parts.len() != 2 { fail BadFlag { why: "$text is not a FIRST-LAST port range" } }
+    let first = port_number(parts[0])?
+    let last = port_number(parts[1])?
+    if last < first { fail BadFlag { why: "$text is not a FIRST-LAST port range" } }
+    (first, last)
+}
+
+fn relay_config(a: ServerArgs, token: str) -> shunt.relay.Config fails { BadFlag } {
+    if token.len() < shunt.auth.MIN_TOKEN { fail BadFlag { why: "the token needs ${shunt.auth.MIN_TOKEN} characters or more" } }
+    let domain = std.text.ascii_lower_str(a.domain)
+    for label in domain.split(".") {
+        if !shunt.http1.valid_label(label) { fail BadFlag { why: "${a.domain} is not a domain" } }
+    }
+    let (tcp_first, tcp_last) = port_range(a.tcp_ports)?
+    shunt.relay.Config {
+        domain,
+        token: token.clone(),
+        https: a.https,
+        http_addr: address(a.http)?,
+        control_addr: address(a.control)?,
+        tcp_first,
+        tcp_last,
+        max_streams: a.max_streams,
+    }
+}
+
+fn agent_config(a: ClientArgs, kind: shunt.wire.Kind) -> shunt.agent.Config fails { BadFlag } {
+    if a.token.len() == 0 { fail BadFlag { why: "pass the relay's token with --token or SHUNT_TOKEN" } }
+    if a.port == 0 { fail BadFlag { why: "0 is not a port" } }
+    let colon = std.bytes.find_byte(a.server, 0, a.server.len(), ':')
+    let relay_port = if colon < a.server.len() { port_number(a.server[colon + 1..])? } else { CONTROL_PORT }
+    shunt.agent.Config {
+        relay_host: a.server[..colon].clone(),
+        relay_port,
+        token: a.token.clone(),
+        kind,
+        local_port: a.port,
+    }
+}
+
+fn say(mut lines: Vec<str>) needs { std.sys.Stdio } {
+    for line in lines { std.sys.Stdio.eprintln(line) }
+    lines.clear()
+}
+
+fn serve(a: ServerArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { BadFlag, std.sys.IoError } {
+    let token = a.token.clone()
+    if token.len() == 0 {
+        let raw = std.sys.Random.bytes(24) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+        token = std.enc.hex_str(raw)
+        std.sys.Stdio.eprintln("no token was given, so this run uses: $token")
+    }
+    let r = shunt.relay.Relay.open(relay_config(a, token)?)?
+    std.sys.Stdio.eprintln("relay for *.${a.domain}: public HTTP on ${a.http}, clients on ${a.control}")
+    while true {
+        r.turn(FOREVER)?
+        say(mut r.notices)
+    }
+}
+
+fn connect(move config: shunt.agent.Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
+    let a = shunt.agent.Agent.open(move config)?
+    while a.state != .Stopped {
+        a.turn(FOREVER)?
+        say(mut a.notices)
+    }
+    1
+}
+
+fn dispatch(c: Command) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } fails { BadFlag, std.sys.IoError } {
+    match c {
+        .Server(a) => {
+            serve(a)?
+            0
+        }
+        .Http(a, n) => {
+            let config = agent_config(a, .Http)?
+            if n.subdomain.len() > 0 && !shunt.http1.valid_label(n.subdomain) { fail BadFlag { why: "a subdomain is 1 to 63 lowercase letters, digits or hyphens" } }
+            config.name = n.subdomain.clone()
+            connect(move config)?
+        }
+        .Tcp(a, p) => {
+            let config = agent_config(a, .Tcp)?
+            config.remote_port = p.remote_port
+            connect(move config)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Stdio } {
+    cli.run_as<Command>("shunt", "shunt 0.1.0", { c =>
+        try { dispatch(c)? } catch {
+            BadFlag { why } => {
+                std.sys.Stdio.eprintln("shunt: $why")
+                2
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("shunt: ${kind.message()} $path")
+                1
+            }
+        }
+    })
+}
