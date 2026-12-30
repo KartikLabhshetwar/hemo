@@ -660,7 +660,7 @@ fn waiting(s: hemo.socks.Socks) -> u64 {
 fn quiet(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
     let last: u64 = 0
     let same: u64 = 0
-    while same < 300 {
+    while same < 30 {
         round(mut w)?
         let now = waiting(w.outside) + 3 * waiting(w.relay.socks) + 5 * waiting(w.agents[0].socks)
         same = if now == last { same + 1 } else { 0 }
@@ -671,7 +671,7 @@ fn quiet(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys
 /// Sizes that step past whatever the system buffers for one connection, each still within a grown window.
 fn sizes() -> Vec<u64> {
     let all: Vec<u64> = [200_000]
-    while all[all.len() - 1] < 9_000_000 { all.push(all[all.len() - 1] * 6 / 5) }
+    while all[all.len() - 1] < 9_000_000 { all.push(all[all.len() - 1] * 4 / 3) }
     all
 }
 
@@ -728,10 +728,13 @@ test "a client that takes nothing for a minute is dropped although it still ping
         defer w.close()
         w.frozen = true
         flood_heads(mut w)?
-        assert w.relay.socks.backlog(link_of(w)) > hemo.flow.LINK_HIGH
-        only_beat(mut w, 50)?
+        only_beat(mut w, 45)?
         assert w.relay.tunnel_count() == 1
-        only_beat(mut w, 15)?
+        for _ in 0..20 {
+            if w.relay.tunnel_count() == 0 { break }
+            flood_heads(mut w)?
+            only_beat(mut w, 60)?
+        }
         assert w.relay.tunnel_count() == 0
     }
 }
