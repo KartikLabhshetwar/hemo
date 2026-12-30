@@ -10,7 +10,9 @@ You do not have to buy a domain. hemo works with any name that points at your re
 | A server | [A free name](#use-a-free-name) | `https://demo.203-0-113-5.sslip.io` |
 | A server | [Only its address](#use-only-the-address) | `http://203.0.113.5:20000` |
 | No server | [A Cloudflare quick tunnel](#use-a-cloudflare-quick-tunnel) | `https://some-random-words.trycloudflare.com` |
-| A domain already | [Host a relay](/docs/self-host) | `https://demo.tunnel.example.com` |
+| No server | [localhost.run](#use-localhostrun) | `https://some-random-words.app.lhr.life` |
+| No server, but a domain on Cloudflare | [A Cloudflare tunnel](#use-your-own-domain-without-a-server) | `https://demo.example.com` |
+| A server and a domain | [Host a relay](/docs/self-host) | `https://demo.tunnel.example.com` |
 
 The examples use `203.0.113.5` as the address of the server.
 
@@ -83,3 +85,30 @@ The subdomain is the first part of the address that `cloudflared` printed.
 </Steps>
 
 The name changes each time you start `cloudflared`. Cloudflare offers quick tunnels for testing and does not promise that they stay up. On 30 December 2026 the names it gave out did not work from two different networks, so this setup is not confirmed yet. If the address does not open after a minute, the fault is probably on Cloudflare's side.
+
+## Use localhost.run
+
+[localhost.run](https://localhost.run) does the same job over SSH, so there is nothing to install. Its free tier is slow and changes the name from time to time.
+
+```sh
+ssh -R 80:127.0.0.1:8080 nokey@localhost.run
+```
+
+It prints a name such as `abc123.app.lhr.life`. Split it at the first dot:
+
+```sh
+export HEMO_TOKEN=$(openssl rand -hex 24)
+hemo server --domain app.lhr.life --https --control 127.0.0.1:7835 &
+hemo http 3000 --subdomain abc123
+```
+
+## Use your own domain without a server
+
+If Cloudflare manages your domain, `cloudflared` can run on your own machine and give you addresses that stay the same. Follow [Use Cloudflare Tunnel](/docs/self-host#use-cloudflare-tunnel-instead-of-caddy), but do every step on your machine and start the relay like this:
+
+```sh
+hemo server --domain example.com --https --control 127.0.0.1:7835
+hemo http 3000 --subdomain demo
+```
+
+Clients connect on the same machine, so you do not need the `relay.example.com` record or an open port. Nobody has tested this with a real domain yet.
