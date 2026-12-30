@@ -84,18 +84,54 @@ jobs:
           path: hemo-*.*
           if-no-files-found: error
 
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    env:
+      HEMO_DOWNLOAD: http://127.0.0.1:8099
+      HEMO_INSTALL: ${{ github.workspace }}/installed
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: files
+      - name: Install from a local copy of the release files
+        shell: bash
+        run: |
+          cd files
+          python=$(command -v python3 || command -v python)
+          "$python" -c 'import glob, hashlib; [print(hashlib.sha256(open(f, "rb").read()).hexdigest() + "  " + f) for f in sorted(glob.glob("hemo-*"))]' | tr -d '\r' > SHA256SUMS
+          cat SHA256SUMS
+          "$python" -m http.server 8099 --bind 127.0.0.1 &
+          sleep 2
+          cd ..
+          run() { if [ "$RUNNER_OS" = Windows ]; then powershell -ExecutionPolicy Bypass -File install.ps1; else sh install.sh; fi; }
+          run
+          installed/hemo --version
+          echo 0000 > files/SHA256SUMS
+          if run; then echo "installed a file with a wrong checksum"; exit 1; fi
+          kill %1
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, install]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
       - run: |
           sha256sum hemo-* > SHA256SUMS
+          test "v$(sed -n 's/.*version: "\(.*\)".*/\1/p' package.blood)" = "$GITHUB_REF_NAME"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes hemo-* SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
