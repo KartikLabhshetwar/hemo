@@ -4,7 +4,6 @@ const SECOND: u64 = 1_000_000_000
 const NAME_HOLD: u64 = 120 * SECOND
 const HEAD_LIMIT: u64 = 10 * SECOND
 const IDLE_LIMIT: u64 = 180 * SECOND
-const STALL_LIMIT: u64 = 60 * SECOND
 const RAW_STALL_LIMIT: u64 = 900 * SECOND
 const HANDSHAKES: u64 = 256
 const LINGER: u64 = 2 * SECOND
@@ -57,6 +56,8 @@ struct Tunnel {
     heard_at: u64
     pinged_at: u64
     starved: bool
+    wake: u64
+    wrote_at: u64
 }
 
 struct Visitor {
@@ -112,6 +113,8 @@ fn blank_tunnel(now: u64) -> Tunnel {
         heard_at: now,
         pinged_at: now,
         starved: false,
+        wake: 0,
+        wrote_at: now,
     }
 }
 
@@ -257,7 +260,6 @@ fn open_stream(mut r: Relay, i: u64, link: u64) {
 fn release_stream(mut r: Relay, i: u64) {
     if !r.visitors[i].live { return }
     r.visitors[i].live = false
-    r.visitors[i].flow.shrink(mut r.pool)
     let link = r.visitors[i].flow.link
     let _ = r.tunnels[link].streams.remove(r.visitors[i].flow.stream)
 }
@@ -270,6 +272,7 @@ fn abandon_stream(mut r: Relay, i: u64, code: hemo.wire.ResetCode) {
 
 fn drop_visitor(mut r: Relay, i: u64) needs { std.sys.Net, std.sys.Poll } {
     abandon_stream(mut r, i, .Cancelled)
+    r.visitors[i].flow.shrink(mut r.pool)
     r.visitors_open -= 1
     r.roles[i] = .Vacant
     r.socks.close(i)
@@ -303,6 +306,7 @@ fn pump_visitor(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Pol
         r.visitors[i].moved_at = now
         if r.visitors[i].live { r.visitors[i].flow.consumed(mut r.socks, wrote, r.socks.backlog(i) == 0, mut r.pool) }
     }
+    if !r.visitors[i].live && r.socks.backlog(i) == 0 { r.visitors[i].flow.shrink(mut r.pool) }
     if r.socks.slots[i].broken {
         drop_visitor(mut r, i)
         return
@@ -431,7 +435,7 @@ fn pump_link(mut r: Relay, link: u64, now: u64) needs { std.sys.Net, std.sys.Pol
     }
     rx.consume(n)
     r.socks.slots[link].rx = move rx
-    let _ = r.socks.flush(link)
+    if r.socks.flush(link) > 0 || r.socks.backlog(link) == 0 { r.tunnels[link].wrote_at = now }
     let refused = r.tunnels[link].phase == .Refused && r.socks.slots[link].shut
     if r.socks.slots[link].broken || r.socks.slots[link].ended || refused {
         close_link(mut r, link, now)
@@ -440,7 +444,7 @@ fn pump_link(mut r: Relay, link: u64, now: u64) needs { std.sys.Net, std.sys.Pol
     if n > 0 && r.socks.slots[link].can_read { r.socks.touch(link) }
     if r.tunnels[link].starved && r.socks.backlog(link) <= hemo.flow.LINK_LOW {
         r.tunnels[link].starved = false
-        for v in r.tunnels[link].streams.values_view().to_vec() {
+        for v in hemo.flow.wake_order(r.tunnels[link].streams.values_view(), mut r.tunnels[link].wake) {
             if r.visitors[v].flow.blocked { r.socks.touch(v) }
         }
     }
@@ -743,18 +747,19 @@ fn tick_link(mut r: Relay, link: u64, now: u64) needs { std.sys.Net, std.sys.Pol
     let alive = if r.tunnels[link].phase == .Live {
         hemo.flow.heartbeat(mut r.socks, link, now, r.tunnels[link].heard_at, mut r.tunnels[link].pinged_at)
     } else { now - r.tunnels[link].since < hemo.flow.HANDSHAKE_LIMIT }
-    if !alive { close_link(mut r, link, now) }
+    let stuck = r.socks.backlog(link) > 0 && now - r.tunnels[link].wrote_at > hemo.flow.STALL_LIMIT
+    if !alive || stuck { close_link(mut r, link, now) }
 }
 
 fn tick_visitor(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let idle = now - r.visitors[i].moved_at
     if r.visitors[i].closing {
-        let limit = if r.socks.backlog(i) > 0 { STALL_LIMIT } else { LINGER }
+        let limit = if r.socks.backlog(i) > 0 { hemo.flow.STALL_LIMIT } else { LINGER }
         if idle > limit { drop_visitor(mut r, i) }
         return
     }
     if r.socks.backlog(i) > 0 {
-        if idle > STALL_LIMIT { drop_visitor(mut r, i) }
+        if idle > hemo.flow.STALL_LIMIT { drop_visitor(mut r, i) }
         return
     }
     if !r.visitors[i].live {
@@ -763,10 +768,10 @@ fn tick_visitor(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Pol
         } else if idle > (if r.visitors[i].served { IDLE_LIMIT } else { HEAD_LIMIT }) { drop_visitor(mut r, i) }
         return
     }
-    if r.visitors[i].flow.blocked && idle > (if r.visitors[i].raw { RAW_STALL_LIMIT } else { STALL_LIMIT }) {
+    if r.visitors[i].flow.blocked && r.visitors[i].flow.window == 0 && idle > (if r.visitors[i].raw { RAW_STALL_LIMIT } else { hemo.flow.STALL_LIMIT }) {
         fail_exchange(mut r, i, 504, "the local service stopped reading the request", now)
         return
     }
     let waiting_for_body = !r.visitors[i].raw && !(r.visitors[i].asked is .Done) && !r.visitors[i].flow.blocked
-    if waiting_for_body && idle > STALL_LIMIT { fail_exchange(mut r, i, 408, "the request body stalled", now) }
+    if waiting_for_body && idle > hemo.flow.STALL_LIMIT { fail_exchange(mut r, i, 408, "the request body stalled", now) }
 }

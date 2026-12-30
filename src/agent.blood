@@ -58,6 +58,7 @@ struct Leg {
     scanned: u64
     status: u16
     started_at: u64
+    wrote_at: u64
     line: str
     again: std.bytes.Bytes
     shown: u64
@@ -83,6 +84,7 @@ pub struct Agent {
     heard_at: u64
     pinged_at: u64
     starved: bool
+    wake: u64
     next_tick: u64
     log: hemo.inspect.Log
     pool: u64
@@ -105,6 +107,7 @@ fn blank_leg(now: u64) -> Leg {
         scanned: 0,
         status: 0,
         started_at: now,
+        wrote_at: now,
         line: "",
         again: std.bytes.Bytes.new(),
         shown: 0,
@@ -137,6 +140,7 @@ pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Net, std.sys.Pol
         heard_at: 0,
         pinged_at: 0,
         starved: false,
+        wake: 0,
         next_tick: 0,
         log: hemo.inspect.Log.new(),
         pool: hemo.flow.GROWTH_POOL,
@@ -342,7 +346,7 @@ fn pump_link(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.
     if n > 0 && a.socks.slots[link].can_read { a.socks.touch(link) }
     if a.starved && a.socks.backlog(link) <= hemo.flow.LINK_LOW {
         a.starved = false
-        for i in a.streams.values_view().to_vec() {
+        for i in hemo.flow.wake_order(a.streams.values_view(), mut a.wake) {
             if i != PENDING && a.legs[i].flow.blocked { a.socks.touch(i) }
         }
     }
@@ -646,6 +650,7 @@ fn pump_leg(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } 
     if !a.socks.slots[i].broken { a.legs[i].connected = true }
     a.socks.fill(i, LEG_RX)
     let wrote = a.socks.flush(i)
+    if wrote > 0 || a.socks.backlog(i) == 0 { a.legs[i].wrote_at = now }
     if wrote > 0 { a.legs[i].flow.consumed(mut a.socks, wrote, a.socks.backlog(i) == 0, mut a.pool) }
     a.legs[i].flow.blocked = false
     if a.legs[i].raw { pump_raw(mut a, i, now) } else { pump_answer(mut a, i, now) }
@@ -758,12 +763,21 @@ fn forward_answer(mut a: Agent, i: u64, mut rx: std.bytes.Bytes) -> bool fails {
     true
 }
 
+/// Whether the service answered but stopped reading the rest of its request.
+fn left_unread(a: Agent, i: u64, now: u64) -> bool {
+    !a.legs[i].raw && a.legs[i].flow.sent_end && a.socks.backlog(i) > 0 && now - a.legs[i].wrote_at > hemo.flow.STALL_LIMIT
+}
+
 fn tick(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     for i in 0..a.roles.len() {
         match a.roles[i] {
             .Spare(until) if now >= until => drop_spare(mut a, i)
             .Browser(until) if now >= until => drop_socket(mut a, i)
             .InspectDoor => a.socks.touch(i)
+            .Leg if left_unread(a, i, now) => {
+                a.legs[i].flow.reset(mut a.socks, .Cancelled)
+                end_leg(mut a, i)
+            }
             _ => {}
         }
     }

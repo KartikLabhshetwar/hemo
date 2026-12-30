@@ -5,6 +5,8 @@ pub const LINK_LOW: u64 = 65536
 pub const LINK_FULL: u64 = 1310720
 pub const GROWTH_POOL: u64 = 67108864
 pub const PING_EVERY: u64 = 15_000_000_000
+pub const CREDIT_STEP: u64 = 32768
+pub const STALL_LIMIT: u64 = 60_000_000_000
 pub const LINK_SILENCE: u64 = 45_000_000_000
 pub const HANDSHAKE_LIMIT: u64 = 10_000_000_000
 
@@ -16,6 +18,7 @@ pub struct Flow {
     pub budget: u64
     pub size: u64
     pub owed: u64
+    pub since_growth: u64
     pub sent_end: bool
     pub got_end: bool
     pub blocked: bool
@@ -29,6 +32,7 @@ pub fn Flow.new(link: u64, stream: u32) -> Flow {
         budget: hemo.wire.WINDOW,
         size: hemo.wire.WINDOW,
         owed: 0,
+        since_growth: 0,
         sent_end: false,
         got_end: false,
         blocked: false,
@@ -90,11 +94,13 @@ pub fn Flow.receive(mut f: Flow, n: u64) fails { hemo.wire.BadFrame } {
 pub fn Flow.consumed(mut f: Flow, mut s: hemo.socks.Socks, n: u64, keeps_up: bool, mut pool: u64) {
     if f.is_quiet() { return }
     f.owed += n
-    if f.owed < f.size / 2 || f.got_end { return }
-    if keeps_up && f.size < hemo.wire.MAX_WINDOW && pool >= f.size {
+    f.since_growth += n
+    if f.owed < CREDIT_STEP || f.got_end { return }
+    if keeps_up && f.since_growth >= f.size / 2 && f.size < hemo.wire.MAX_WINDOW && pool >= f.size {
         pool -= f.size
         f.owed += f.size
         f.size *= 2
+        f.since_growth = 0
     }
     hemo.wire.push(mut s.slots[f.link].tx, .Window { stream: f.stream, credit: f.owed.to_u32() })
     f.budget += f.owed
@@ -111,6 +117,14 @@ pub fn Flow.shrink(mut f: Flow, mut pool: u64) {
 pub fn Flow.credit(mut f: Flow, n: u32) fails { hemo.wire.BadFrame } {
     f.window += n.to_u64()
     if f.window > hemo.wire.MAX_WINDOW { fail hemo.wire.BadFrame {} }
+}
+
+/// The sockets to wake once a full link has drained, starting one further each time so that none starves.
+pub fn wake_order(sockets: [u64], mut from: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for n in 0..sockets.len() { order.push(sockets[(n + from) % sockets.len()]) }
+    from += 1
+    order
 }
 
 /// Keeps a link honest: pings when due and reports a peer that has gone silent.

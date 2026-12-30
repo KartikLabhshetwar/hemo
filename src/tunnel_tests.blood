@@ -4,6 +4,7 @@ const MS: u64 = 1_000_000
 const SECOND: u64 = 1000 * MS
 const TOKEN: str = "correct horse battery staple"
 const CONTROL: u16 = 7835
+const STREAMS: u64 = 32
 const BIG: u64 = 8_000_000
 
 struct Peer {
@@ -33,6 +34,9 @@ struct World {
     origin_port: u16
     raw_origin: bool
     frozen: bool
+    deaf: bool
+    deaf_origin: bool
+    linger: u64
     drained: u64
     peers: Vec<Peer>
     outside: hemo.socks.Socks
@@ -49,7 +53,7 @@ fn relay_config(control: u16) -> hemo.relay.Config {
         control_addr: std.sys.SocketAddr.localhost(control),
         tcp_first: 21000,
         tcp_last: 21009,
-        max_streams: 20,
+        max_streams: STREAMS,
         max_visitors: 100,
     }
 }
@@ -68,6 +72,9 @@ fn build(control: u16, step: u64) -> World needs { std.sys.Net, std.sys.Poll, st
         origin_port,
         raw_origin: false,
         frozen: false,
+        deaf: false,
+        deaf_origin: false,
+        linger: 0,
         drained: 0,
         peers: [],
         outside: hemo.socks.Socks.open()?,
@@ -103,10 +110,10 @@ fn round(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys
         for i in 0..w.agents.len() { w.agents[i].turn(0)? }
     }
     serve_origin(mut w)?
-    w.outside.wait(0)?
+    w.outside.wait(w.linger)?
     while w.outside.next() is .Some(i) {
         if !w.outside.is_open(i) { continue }
-        w.outside.fill(i, 64_000_000)
+        if !w.deaf { w.outside.fill(i, 64_000_000) }
         let _ = w.outside.flush(i)
     }
 }
@@ -136,6 +143,7 @@ fn serve_origin(mut w: World) needs { std.sys.Net, std.sys.Poll } fails { std.sy
             }
             continue
         }
+        if w.deaf_origin && w.peers[i].mode == .Drain { continue }
         w.origin.fill(i, 262144)
         answer(mut w, i)
         let _ = w.origin.flush(i)
@@ -174,11 +182,12 @@ fn answer(mut w: World, i: u64) {
                 w.origin.slots[i].tx.push_str("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
                 w.peers[i].mode = .Drain
             }
-            "/big" => {
-                w.origin.slots[i].tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: $BIG\r\n\r\n")
-                w.origin.slots[i].tx.push_str("x".repeat(BIG))
-            }
             "/nonsense" => w.origin.slots[i].tx.push_str("HELLO\r\n\r\n")
+            _ if path.starts_with("/big/") => {
+                let size = std.num.parse_u64(path["/big/".len()..]) ?? 0
+                w.origin.slots[i].tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: $size\r\n\r\n")
+                w.origin.slots[i].tx.push_str("x".repeat(size))
+            }
             _ => {
                 let body = "$path on $host"
                 w.origin.slots[i].tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
@@ -481,10 +490,21 @@ test "one tunnel cannot hold more than its share of open requests" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
-        for _ in 0..20 { let _ = visit(mut w, w.relay.http_port(), get("/hold", "demo"))? }
+        for _ in 0..STREAMS { let _ = visit(mut w, w.relay.http_port(), get("/hold", "demo"))? }
         assert !wait_for(mut w, SECOND, { _ => false })?
         assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 503 ")
         assert live(w, 0)
+    }
+}
+
+/// Sends long request heads for the first client and hangs up on each once it is sent.
+fn flood_heads(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let long = "a".repeat(30_000)
+    for _ in 0..600 {
+        let v = visit(mut w, w.relay.http_port(), "GET / HTTP/1.1\r\nHost: demo.tunnel.test\r\nX-Long: $long\r\n\r\n")?
+        while w.outside.backlog(v) > 0 && !w.outside.slots[v].broken { round(mut w)? }
+        round(mut w)?
+        w.outside.close(v)
     }
 }
 
@@ -502,13 +522,8 @@ test "a client that stops reading cannot make the relay hoard memory" {
         let _ = join(mut w, move config)?
         assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
         w.frozen = true
-        let long = "a".repeat(30_000)
-        for _ in 0..600 {
-            let v = visit(mut w, w.relay.http_port(), "GET / HTTP/1.1\r\nHost: demo.tunnel.test\r\nX-Long: $long\r\n\r\n")?
-            round(mut w)?
-            round(mut w)?
-            w.outside.close(v)
-        }
+        flood_heads(mut w)?
+        assert most_queued(w.relay.socks) > hemo.flow.LINK_HIGH
         assert most_queued(w.relay.socks) < hemo.flow.LINK_FULL + 65536
 
         let link = w.agents[0].link
@@ -542,7 +557,7 @@ test "uploads that nobody reads are given up after a minute" {
         post.push_str("x".repeat(1_000_000))
         let stays = visit(mut w, w.relay.http_port(), post)?
         let leaves: Vec<u64> = []
-        for _ in 0..19 { leaves.push(visit(mut w, w.relay.http_port(), post)?) }
+        for _ in 1..STREAMS { leaves.push(visit(mut w, w.relay.http_port(), post)?) }
         only_beat(mut w, 5)?
         for v in leaves { w.outside.close(v) }
         only_beat(mut w, 50)?
@@ -607,10 +622,165 @@ test "a long link is not held back by a small window" {
         defer w.close()
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 25 * MS })
         let from = std.sys.Clock.now()
-        let v = visit(mut w, w.relay.http_port(), get("/big", "demo"))?
+        let v = visit(mut w, w.relay.http_port(), get("/big/$BIG", "demo"))?
         assert wait_for(mut w, 60 * SECOND, { w => w.outside.slots[v].rx.len() > BIG })?
         let took = (std.sys.Clock.now() - from) / MS
         assert took < 1200
         assert w.relay.pool == hemo.flow.GROWTH_POOL
+    }
+}
+
+/// A connected world on real sockets whose clock only moves when a test moves it.
+fn timeless() -> World needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let w = build(0, 5 * MS)?
+    w.linger = MS / 5
+    let config = agent_config(w, "demo")
+    let _ = join(mut w, move config)?
+    let _ = wait_for(mut w, 9 * SECOND, { w => live(w, 0) })?
+    w.step = 200 * MS
+    w
+}
+
+/// Runs real rounds, with the clock standing still, until `done` or far too long.
+fn settle(mut w: World, done: |view World| -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    for _ in 0..50_000 {
+        if done(w) { return true }
+        round(mut w)?
+    }
+    false
+}
+
+fn waiting(s: hemo.socks.Socks) -> u64 {
+    let sum: u64 = 0
+    for i in 0..s.slots.len() { sum += s.backlog(i) + s.slots[i].rx.len() }
+    sum
+}
+
+/// Runs real rounds until no bytes have moved for a good while.
+fn quiet(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let last: u64 = 0
+    let same: u64 = 0
+    while same < 300 {
+        round(mut w)?
+        let now = waiting(w.outside) + 3 * waiting(w.relay.socks) + 5 * waiting(w.agents[0].socks)
+        same = if now == last { same + 1 } else { 0 }
+        last = now
+    }
+}
+
+/// Sizes that step past whatever the system buffers for one connection, each still within a grown window.
+fn sizes() -> Vec<u64> {
+    let all: Vec<u64> = [200_000]
+    while all[all.len() - 1] < 9_000_000 { all.push(all[all.len() - 1] * 6 / 5) }
+    all
+}
+
+test "the client lets go of a service that answered and stopped reading" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        let w = timeless()?
+        defer w.close()
+        w.deaf_origin = true
+        for n in sizes() {
+            let v = visit(mut w, w.relay.http_port(), "POST /early HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: $n\r\n\r\nfirst")?
+            assert settle(mut w, { w => heard(w, v).starts_with("HTTP/1.1 202 ") })?
+            say(mut w, v, "x".repeat(n - 5))
+            quiet(mut w)?
+            w.outside.close(v)
+            assert !wait_for(mut w, 3 * SECOND, { _ => false })?
+        }
+        assert !wait_for(mut w, 70 * SECOND, { _ => false })?
+        assert w.agents[0].streams.len() == 0
+        assert w.agents[0].pool == hemo.flow.GROWTH_POOL
+        assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 200 ")
+    }
+}
+
+test "uploads that share a slow link all finish" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        let w = timeless()?
+        defer w.close()
+        let body = "x".repeat(2_000_000)
+        for _ in 0..20 { let _ = visit(mut w, w.relay.http_port(), "POST /early HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: 2000000\r\n\r\n$body")? }
+        while w.drained < 40_000_000 {
+            w.frozen = true
+            for _ in 0..10 {
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                round(mut w)?
+            }
+            w.frozen = false
+            let had = w.drained
+            if !settle(mut w, { w => w.drained > had })? { break }
+        }
+        assert w.drained == 40_000_000
+    }
+}
+
+test "a full link wakes its streams in turns" {
+    let from: u64 = 0
+    assert hemo.flow.wake_order([7, 8, 9], mut from) == [7, 8, 9]
+    assert hemo.flow.wake_order([7, 8, 9], mut from) == [8, 9, 7]
+    assert hemo.flow.wake_order([], mut from) == []
+}
+
+test "a client that takes nothing for a minute is dropped although it still pings" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        let w = timeless()?
+        defer w.close()
+        w.frozen = true
+        flood_heads(mut w)?
+        assert w.relay.socks.backlog(link_of(w)) > hemo.flow.LINK_HIGH
+        only_beat(mut w, 50)?
+        assert w.relay.tunnel_count() == 1
+        only_beat(mut w, 15)?
+        assert w.relay.tunnel_count() == 0
+    }
+}
+
+test "window growth stays charged while visitors leave their answers unread" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        let w = timeless()?
+        defer w.close()
+        w.deaf = true
+        for n in sizes() {
+            let _ = visit(mut w, w.relay.http_port(), get("/big/$n", "demo"))?
+            quiet(mut w)?
+        }
+        let owed: u64 = 0
+        for i in 0..w.relay.visitors.len() {
+            let unread = if w.relay.roles[i] == .Visitor { w.relay.socks.backlog(i) } else { 0 }
+            if unread <= hemo.wire.WINDOW { continue }
+            owed += unread - hemo.wire.WINDOW
+        }
+        assert hemo.flow.GROWTH_POOL - w.relay.pool >= owed
+        w.deaf = false
+        for v in 0..w.outside.slots.len() { w.outside.touch(v) }
+        assert wait_for(mut w, 50 * SECOND, { w => w.relay.pool == hemo.flow.GROWTH_POOL })?
+    }
+}
+
+test "a slow reader keeps getting credit after its window has grown" {
+    provide { std.sys.Host } {
+        let s = hemo.socks.Socks.open()?
+        defer s.shutdown()
+        let link = s.listen(std.sys.SocketAddr.localhost(0))?
+        let f = hemo.flow.Flow.new(link, 1)
+        let pool = hemo.flow.GROWTH_POOL
+        while f.size < hemo.wire.MAX_WINDOW {
+            f.receive(hemo.wire.WINDOW / 2)?
+            f.consumed(mut s, hemo.wire.WINDOW / 2, true, mut pool)
+        }
+        f.receive(hemo.flow.CREDIT_STEP)?
+        let before = f.budget
+        f.consumed(mut s, hemo.flow.CREDIT_STEP, false, mut pool)
+        assert f.budget == before + hemo.flow.CREDIT_STEP
+        f.shrink(mut pool)
+        assert pool == hemo.flow.GROWTH_POOL
+    }
+}
+
+fn link_of(w: World) -> u64 {
+    match w.relay.claims.get_view_str("http:demo") {
+        .Some(c) => c.link ?? 0
+        .None => 0
     }
 }
