@@ -3,7 +3,7 @@ title: Host a relay
 description: Run hemo on a server with your own domain and HTTPS.
 ---
 
-You need a Linux server with a public address and a domain. hemo does not serve HTTPS itself, so a proxy in front of it holds the certificate. This guide uses Caddy.
+You need a Linux server with a public address, and a domain that you already own. No domain? See [Without a domain](/docs/no-domain). hemo does not serve HTTPS itself, so a proxy in front of it holds the certificate. This guide uses Caddy.
 
 The examples use `*.tunnel.example.com` for the tunnels and `relay.example.com` for the clients.
 
@@ -91,9 +91,27 @@ hemo http 3000
 
 ## Use Cloudflare Tunnel instead of Caddy
 
-Run `cloudflared` on the server and send `*.example.com` to `http://127.0.0.1:8080`. Cloudflare's free certificate covers one level of subdomain, so start the relay with `--domain example.com` and not a deeper name.
+If Cloudflare manages your domain, its tunnel can replace Caddy, the certificate and the open port 443. Create a tunnel on the server:
 
-hemo clients and TCP tunnels do not speak HTTP. Keep `relay.example.com` as a DNS-only record so that they reach the server directly. Nobody has tested this setup yet.
+```sh
+cloudflared tunnel login
+cloudflared tunnel create hemo
+```
+
+Send every name to the relay:
+
+```yaml title="~/.cloudflared/config.yml"
+tunnel: <the tunnel's ID>
+credentials-file: /home/<you>/.cloudflared/<the tunnel's ID>.json
+ingress:
+  - hostname: "*.example.com"
+    service: http://127.0.0.1:8080
+  - service: http_status:404
+```
+
+In Cloudflare's DNS settings, add a `CNAME` record named `*` that points at `<the tunnel's ID>.cfargotunnel.com`. Then run `cloudflared tunnel run hemo`, and set `HEMO_DOMAIN=example.com`. Cloudflare's free certificate covers one level of subdomain, so do not use a deeper name.
+
+hemo clients and TCP tunnels do not speak HTTP. Keep `relay.example.com` as a DNS-only record, so that they reach the server directly on port 7835. Nobody has tested this setup with a real domain yet.
 
 ## Update the relay
 

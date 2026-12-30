@@ -1,0 +1,85 @@
+---
+title: Without a domain
+description: Use hemo without buying a domain, with a free name, a plain address or Cloudflare.
+---
+
+You do not have to buy a domain. hemo works with any name that points at your relay, and TCP tunnels need no name at all.
+
+| You have | Use | Visitors open |
+| --- | --- | --- |
+| A server | [A free name](#use-a-free-name) | `https://demo.203-0-113-5.sslip.io` |
+| A server | [Only its address](#use-only-the-address) | `http://203.0.113.5:20000` |
+| No server | [A Cloudflare quick tunnel](#use-a-cloudflare-quick-tunnel) | `https://some-random-words.trycloudflare.com` |
+| A domain already | [Host a relay](/docs/self-host) | `https://demo.tunnel.example.com` |
+
+The examples use `203.0.113.5` as the address of the server.
+
+## Use a free name
+
+[sslip.io](https://sslip.io) is a free DNS service. Every name that ends in `203-0-113-5.sslip.io` points at `203.0.113.5`, so there is nothing to register.
+
+Follow [Host a relay](/docs/self-host) with these changes:
+
+1. Skip the DNS step.
+2. Write `HEMO_DOMAIN=203-0-113-5.sslip.io` in the settings.
+3. List the tunnel names you want in the `Caddyfile`. Caddy then gets an ordinary certificate for each, without a DNS module:
+
+```txt title="/etc/caddy/Caddyfile"
+demo.203-0-113-5.sslip.io, api.203-0-113-5.sslip.io {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+4. Open port 80 as well, because Caddy uses it to prove that it owns the names.
+5. Connect to the address:
+
+```sh
+hemo http 3000 --server 203.0.113.5 --subdomain demo
+```
+
+The names were tested with hemo, but the certificates were not. Many people share `sslip.io`, so a certificate authority may refuse one for a while.
+
+## Use only the address
+
+A TCP tunnel gets its own port on the server, and a web service works through it too:
+
+```sh
+hemo tcp 3000 --server 203.0.113.5
+```
+
+Visitors open `http://203.0.113.5` with the port that hemo prints. There is no HTTPS and no inspector.
+
+## Use a Cloudflare quick tunnel
+
+Here everything runs on your own machine. [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) gives you a random public name for free, and hemo adds the inspector and replay. Traffic goes through Cloudflare.
+
+<Steps>
+<Step>
+
+### Start cloudflared
+
+```sh
+cloudflared tunnel --url http://127.0.0.1:8080
+```
+
+It prints an address such as `https://some-random-words.trycloudflare.com`.
+
+</Step>
+<Step>
+
+### Start a local relay
+
+In a second terminal:
+
+```sh
+export HEMO_TOKEN=$(openssl rand -hex 24)
+hemo server --domain trycloudflare.com --https --control 127.0.0.1:7835 &
+hemo http 3000 --subdomain some-random-words
+```
+
+The subdomain is the first part of the address that `cloudflared` printed.
+
+</Step>
+</Steps>
+
+The name changes each time you start `cloudflared`. Cloudflare offers quick tunnels for testing and does not promise that they stay up. On 30 December 2026 the names it gave out did not work from two different networks, so this setup is not confirmed yet. If the address does not open after a minute, the fault is probably on Cloudflare's side.
