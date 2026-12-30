@@ -38,6 +38,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
             while data := self.connection.recv(65536):
                 self.connection.sendall(data)
             self.close_connection = True
+        elif self.path == "/head":
+            self.reply(json.dumps(self.headers.items()).encode())
         elif self.path == "/slow":
             time.sleep(1)
             self.reply(b"slow")
@@ -64,9 +66,9 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def start(*arguments, token=TOKEN):
+def start(*arguments, token=TOKEN, login=""):
     log = tempfile.TemporaryFile()
-    process = subprocess.Popen([HEMO, *arguments], stdout=log, stderr=log, env={**os.environ, "HEMO_TOKEN": token})
+    process = subprocess.Popen([HEMO, *arguments], stdout=log, stderr=log, env={**os.environ, "HEMO_TOKEN": token, "HEMO_BASIC_AUTH": login})
     process.log = log
     RUNNING.append(process)
     return process
@@ -102,7 +104,11 @@ def check(name):
     return run
 
 
-PUBLIC, CONTROL, REMOTE, INSPECT = free_port(), free_port(), 20042, free_port()
+def seen(**options):
+    return [(name.lower(), value) for name, value in json.loads(ask("GET", "/head", **options)[1])]
+
+
+PUBLIC, CONTROL, REMOTE, INSPECT, OPEN = free_port(), free_port(), 20042, free_port(), free_port()
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
 server.daemon_threads = True
 server.request_queue_size = 128
@@ -188,11 +194,37 @@ try:
         assert detail["summary"]["replayed"] and base64.b64decode(detail["response"]).endswith(b"hello")
         assert ask("GET", "/api/requests", port=INSPECT, headers={"Host": "evil.example"})[0] == 403
 
+    @check("a password, another host and its own Host header")
+    def _():
+        login = base64.b64encode(b"ann:open sesame").decode()
+        locked = start("http", f"127.0.0.1:{LOCAL}", *TO, "--subdomain", "locked", "--host-header", "rewrite", "--inspect-port", "0", login="ann:open sesame")
+        until(locked, f"-> 127.0.0.1:{LOCAL}, with a password")
+        assert ask("GET", "/", name="locked")[0] == 401
+        assert ask("POST", "/", b"x" * 5_000_000, name="locked", headers={"Authorization": f"Basic {login}"}) == (200, b"x" * 5_000_000)
+        fields = seen(name="locked", headers={"Authorization": f"Basic {login}"})
+        assert ("host", f"127.0.0.1:{LOCAL}") in fields and ("x-forwarded-host", "locked.hemo.test") in fields
+        assert "authorization" not in dict(fields)
+        assert "sesame" not in said(locked) and login not in said(locked)
+
+    @check("the visitor's address, without a proxy and behind one")
+    def _():
+        forged = {"X-Forwarded-For": "6.6.6.6", "X-Forwarded-Proto": "https", "Forwarded": "for=6.6.6.6"}
+        assert ("x-forwarded-for", "6.6.6.6") in seen(headers=forged)
+        control = free_port()
+        open_relay = start("server", "--domain", "hemo.test", "--http", f"0.0.0.0:{OPEN}", "--control", f"127.0.0.1:{control}")
+        until(open_relay, "relay for")
+        until(start("http", str(LOCAL), "--server", f"127.0.0.1:{control}", "--subdomain", "demo", "--inspect-port", "0"), "-> localhost")
+        fields = seen(port=OPEN, headers=forged)
+        assert ("x-forwarded-for", "127.0.0.1") in fields and ("x-forwarded-proto", "http") in fields
+        assert "6.6.6.6" not in str(fields)
+
     @check("bad tokens, taken names and bad flags are refused")
     def _():
         assert start("http", "1", *TO, token="the wrong token here").wait(10) == 1
         assert start("http", "1", *TO, "--subdomain", "demo").wait(10) == 1
         assert start("http", "1", *TO, "--subdomain", "No_Good").wait(10) == 2
+        assert start("http", "1", *TO, login="ann:short").wait(10) == 2
+        assert start("http", "http://localhost:1", *TO).wait(10) == 2
         assert start(*RELAY, token="short").wait(10) == 2
 
     @check("clients come back after the relay is killed")
