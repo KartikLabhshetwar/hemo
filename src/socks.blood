@@ -32,6 +32,18 @@ pub struct Socks {
     level: bool
 }
 
+/// Who is at the other end of a connection.
+pub service Peers {
+    fn ip(fd: std.os.Fd) -> Option<std.sys.IpAddr>
+}
+
+/// Asks the system, through Blood's own call for it, which knows IPv4 only.
+pub layer Peers.Live: Peers needs { std.os.Libc } {
+    fn ip(fd: std.os.Fd) -> Option<std.sys.IpAddr> {
+        try { .Some(.V4(std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd)?))) } catch { std.os.Errno { .. } => .None }
+    }
+}
+
 fn blank() -> Sock { Sock { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
 
 pub fn Socks.open() -> Socks needs { std.sys.Poll } fails { std.sys.IoError } {
@@ -121,6 +133,13 @@ pub fn Socks.port(s: Socks, i: u64) -> u16 needs { std.sys.Net } {
     let port = std.sys.Net.local_port(fd) ?? 0
     let _ = std.os.into_raw(move fd)
     port
+}
+
+pub fn Socks.peer(s: Socks, i: u64) -> Option<std.sys.IpAddr> needs { Peers } {
+    let fd = std.os.from_raw(s.slots[i].fd)
+    let ip = Peers.ip(fd)
+    let _ = std.os.into_raw(move fd)
+    ip
 }
 
 /// The next waiting connection, or `None` once the listener is drained or out of descriptors.

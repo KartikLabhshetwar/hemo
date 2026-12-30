@@ -62,6 +62,7 @@ struct Tunnel {
 
 struct Visitor {
     flow: hemo.flow.Flow
+    ip: Option<std.sys.IpAddr>
     live: bool
     raw: bool
     scanned: u64
@@ -121,6 +122,7 @@ fn blank_tunnel(now: u64) -> Tunnel {
 fn blank_visitor(now: u64, raw: bool) -> Visitor {
     Visitor {
         flow: hemo.flow.Flow.new(0, 0),
+        ip: .None,
         live: false,
         raw,
         scanned: 0,
@@ -180,7 +182,7 @@ fn set_role(mut r: Relay, i: u64, role: Role) {
 }
 
 /// Waits at most `max_ns` for work, then does all of it that can be done without blocking.
-pub fn Relay.turn(mut r: Relay, max_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+pub fn Relay.turn(mut r: Relay, max_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, hemo.socks.Peers } fails { std.sys.IoError } {
     let before = std.sys.Clock.now()
     let until_tick = r.next_tick.saturating_sub(before)
     r.socks.wait(std.num.min(max_ns, until_tick))?
@@ -195,7 +197,7 @@ pub fn Relay.turn(mut r: Relay, max_ns: u64) needs { std.sys.Net, std.sys.Poll, 
     }
 }
 
-fn pump(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+fn pump(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, hemo.socks.Peers } {
     match r.roles[i] {
         .Vacant => {}
         .ControlDoor | .HttpDoor | .TcpDoor { .. } => pump_door(mut r, i, now)
@@ -204,7 +206,7 @@ fn pump(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.s
     }
 }
 
-fn pump_door(mut r: Relay, door: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+fn pump_door(mut r: Relay, door: u64, now: u64) needs { std.sys.Net, std.sys.Poll, hemo.socks.Peers } {
     let role = r.roles[door]
     for _ in 0..ACCEPT_BATCH {
         let .Some(i) = r.socks.accept(door) else { return }
@@ -234,6 +236,7 @@ fn pump_door(mut r: Relay, door: u64, now: u64) needs { std.sys.Net, std.sys.Pol
             _ => {
                 set_role(mut r, i, .Visitor)
                 r.visitors[i] = blank_visitor(now, false)
+                r.visitors[i].ip = r.socks.peer(i)
                 r.visitors_open += 1
             }
         }
@@ -354,6 +357,40 @@ fn start_request(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Po
     }
 }
 
+fn is_loopback(a: std.sys.SocketAddr) -> bool {
+    match a.ip() {
+        .V4(ip) => ip.octets()[0] == 127
+        .V6(ip) => ip == std.sys.Ipv6Addr.LOCALHOST
+    }
+}
+
+/// Whether visitors arrive through a proxy, whose word about them counts.
+fn behind_proxy(c: Config) -> bool { c.https || is_loopback(c.http_addr) }
+
+/// Fields in which a visitor could lie about where a request came from.
+fn tells_origin(name: [u8]) -> bool {
+    let prefix = "x-forwarded-"
+    (name.len() > prefix.len() && hemo.http1.named(name[0..prefix.len()], prefix)) || hemo.http1.named(name, "forwarded") || hemo.http1.named(name, "x-real-ip")
+}
+
+/// The request head with the visitor's address, scheme and host name in fields that the service can trust.
+fn introduce(r: Relay, i: u64, head: hemo.http1.RequestHead, bytes: [u8]) -> std.bytes.Bytes fails { hemo.http1.BadMessage } {
+    let proxied = behind_proxy(r.config)
+    let put = std.bytes.Bytes.new()
+    if r.visitors[i].ip is .Some(ip) && !(proxied && hemo.http1.field(bytes, head.end, "x-forwarded-for") is .Some(_)) {
+        put.push_str("X-Forwarded-For: ${ip.text()}\r\n")
+    }
+    if !(proxied && hemo.http1.field(bytes, head.end, "x-forwarded-proto") is .Some(_)) {
+        put.push_str(if r.config.https { "X-Forwarded-Proto: https\r\n" } else { "X-Forwarded-Proto: http\r\n" })
+    }
+    if !(proxied && hemo.http1.field(bytes, head.end, "x-forwarded-host") is .Some(_)) {
+        put.push_str("X-Forwarded-Host: ")
+        put.push_bytes(bytes[head.host.from..head.host.to])
+        put.push_str("\r\n")
+    }
+    hemo.http1.rewrite(bytes, head.end, put, { name => !proxied && tells_origin(name) })?
+}
+
 fn route(mut r: Relay, i: u64, head: hemo.http1.RequestHead, rx: std.bytes.Bytes, now: u64) {
     let bytes = rx.view_of()
     let .Some(label) = hemo.http1.label_of(bytes[head.host.from..head.host.to], r.config.domain) else {
@@ -372,6 +409,12 @@ fn route(mut r: Relay, i: u64, head: hemo.http1.RequestHead, rx: std.bytes.Bytes
         refuse(mut r, i, 503, "tunnel $label has too many open requests", now)
         return
     }
+    let opening = introduce(r, i, head, bytes) catch {
+        hemo.http1.BadMessage { status } => {
+            refuse(mut r, i, status, "the request head is too large", now)
+            return
+        }
+    }
     open_stream(mut r, i, l)
     r.visitors[i].asked = head.body
     r.visitors[i].answer = .Done
@@ -381,7 +424,7 @@ fn route(mut r: Relay, i: u64, head: hemo.http1.RequestHead, rx: std.bytes.Bytes
     r.visitors[i].to_head = head.is_head
     r.visitors[i].upgrading = head.upgrade
     r.visitors[i].keep_alive = head.keep_alive
-    r.visitors[i].flow.send(mut r.socks, bytes[0..head.end])
+    r.visitors[i].flow.send(mut r.socks, opening)
 }
 
 fn forward_request(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {

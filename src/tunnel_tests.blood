@@ -7,6 +7,11 @@ const CONTROL: u16 = 7835
 const STREAMS: u64 = 32
 const BIG: u64 = 8_000_000
 
+/// Every visitor comes from the same made-up address.
+layer Stranger: hemo.socks.Peers {
+    fn ip(_fd: std.os.Fd) -> Option<std.sys.IpAddr> { try { .Some(std.sys.IpAddr.parse("203.0.113.9")?) } catch { std.Malformed { .. } => .None } }
+}
+
 struct Peer {
     open: bool
     greeted: bool
@@ -104,7 +109,7 @@ fn join(mut w: World, move config: hemo.agent.Config) -> u64 needs { std.sys.Net
     w.agents.len() - 1
 }
 
-fn round(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn round(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     if w.relay_up { w.relay.turn(0)? }
     if !w.frozen {
         for i in 0..w.agents.len() { w.agents[i].turn(0)? }
@@ -118,7 +123,7 @@ fn round(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys
     }
 }
 
-fn wait_for(mut w: World, limit: u64, done: |view World| -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn wait_for(mut w: World, limit: u64, done: |view World| -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let from = std.sys.Clock.now()
     loop {
         round(mut w)?
@@ -238,7 +243,7 @@ fn heard(w: World, v: u64) -> str { w.outside.slots[v].rx.to_str() ?? "not text"
 
 fn get(path: str, host: str) -> str { "GET $path HTTP/1.1\r\nHost: $host.tunnel.test\r\n\r\n" }
 
-fn ask(mut w: World, path: str, host: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn ask(mut w: World, path: str, host: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let v = visit(mut w, w.relay.http_port(), "GET $path HTTP/1.1\r\nHost: $host.tunnel.test\r\nConnection: close\r\n\r\n")?
     let _ = wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended || w.outside.slots[v].broken })?
     let text = heard(w, v)
@@ -246,7 +251,7 @@ fn ask(mut w: World, path: str, host: str) -> str needs { std.sys.Net, std.sys.P
     text
 }
 
-fn inspect(mut w: World, line: str, port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn inspect(mut w: World, line: str, port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let v = visit(mut w, port, "$line HTTP/1.1\r\nHost: localhost:$port\r\nX-Hemo: 1\r\n\r\n")?
     let _ = wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended })?
     let text = heard(w, v)
@@ -257,7 +262,7 @@ fn inspect(mut w: World, line: str, port: u16) -> str needs { std.sys.Net, std.s
 fn said(notices: Vec<str>, part: str) -> bool { notices.any { n => n.contains(part) } }
 
 test "requests cross real sockets from a visitor to a local service and back" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stranger } {
         let w = build(0, MS / 5)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -272,7 +277,7 @@ test "requests cross real sockets from a visitor to a local service and back" {
 }
 
 test "large bodies survive both framings and more than one window" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stranger } {
         let w = build(0, MS / 5)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -298,7 +303,7 @@ test "large bodies survive both framings and more than one window" {
 }
 
 test "an upgraded connection carries bytes both ways until either side closes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stranger } {
         let w = build(0, MS / 5)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -316,7 +321,7 @@ test "an upgraded connection carries bytes both ways until either side closes" {
 }
 
 test "a raw tcp tunnel carries bytes on the port it was given" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stranger } {
         let w = build(0, MS / 5)?
         defer w.close()
         w.raw_origin = true
@@ -336,7 +341,7 @@ test "a raw tcp tunnel carries bytes on the port it was given" {
 }
 
 test "a wrong token is refused and the client gives up" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stranger } {
         let w = build(0, MS / 5)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -348,7 +353,7 @@ test "a wrong token is refused and the client gives up" {
     }
 }
 
-fn simulated(control: u16, name: str) -> World needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn simulated(control: u16, name: str) -> World needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let w = build(control, 5 * MS)?
     let config = agent_config(w, name)
     let _ = join(mut w, move config)?
@@ -357,7 +362,7 @@ fn simulated(control: u16, name: str) -> World needs { std.sys.Net, std.sys.Poll
 }
 
 test "the client backs off while the relay is away and comes back under the same random name" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "")?
         defer w.close()
         let first = w.agents[0].address.clone()
@@ -378,7 +383,7 @@ test "the client backs off while the relay is away and comes back under the same
 }
 
 test "a silent network is noticed by both sides and healed without help" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         assert wait_for(mut w, 200 * SECOND, { w => !live(w, 0) })? == false
@@ -393,7 +398,7 @@ test "a silent network is noticed by both sides and healed without help" {
 }
 
 test "a client reaches a service on another machine by name, wherever it moves" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         std.sys.DnsTable.set("web", ["127.0.0.9", "127.0.0.1"])
         let w = build(CONTROL, 5 * MS)?
         defer w.close()
@@ -413,7 +418,7 @@ test "a client reaches a service on another machine by name, wherever it moves" 
 }
 
 test "a service whose machine never answers is given up after ten seconds" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         w.agents[0].targets = [std.sys.SocketAddr.localhost(w.origin_port)]
@@ -431,7 +436,7 @@ test "a service whose machine never answers is given up after ten seconds" {
 }
 
 test "a name belongs to its first client, even for a while after it leaves" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -455,7 +460,7 @@ test "a name belongs to its first client, even for a while after it leaves" {
 }
 
 test "slow heads, idle handshakes and lost clients end on time" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         let slow = visit(mut w, w.relay.http_port(), "GET / HT")?
@@ -475,7 +480,7 @@ test "slow heads, idle handshakes and lost clients end on time" {
 }
 
 test "requests are answered whole while reads and writes are short, late and refused" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 4, base_delay_ns: MS, max_jitter_ns: 20 * MS })
@@ -488,7 +493,7 @@ test "requests are answered whole while reads and writes are short, late and ref
 }
 
 test "a body larger than the window keeps exact credit through partial writes" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 4 })
@@ -505,7 +510,7 @@ test "a body larger than the window keeps exact credit through partial writes" {
 }
 
 test "the inspector lists a request with a body and replays it to the local service" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = build(CONTROL, 5 * MS)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -529,7 +534,7 @@ test "the inspector lists a request with a body and replays it to the local serv
 }
 
 test "a tunnel with a password lets nobody else through to the service" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = build(CONTROL, 5 * MS)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -559,7 +564,7 @@ test "a tunnel with a password lets nobody else through to the service" {
 }
 
 test "a service can be given the host name that it expects" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = build(CONTROL, 5 * MS)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -572,7 +577,7 @@ test "a service can be given the host name that it expects" {
 }
 
 test "a rewritten head never earns the relay more credit than it spent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stranger } {
         let s = hemo.socks.Socks.open()?
         defer s.shutdown()
         let link = s.listen(std.sys.SocketAddr.localhost(0))?
@@ -590,8 +595,52 @@ test "a rewritten head never earns the relay more credit than it spent" {
     }
 }
 
+fn asked_with(mut w: World, fields: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
+    let v = visit(mut w, w.relay.http_port(), "GET /head HTTP/1.1\r\nHost: demo.tunnel.test\r\nConnection: close\r\n$fields\r\n")?
+    let _ = wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended || w.outside.slots[v].broken })?
+    let text = heard(w, v)
+    w.outside.close(v)
+    text
+}
+
+const FORGED: str = "X-Forwarded-For: 6.6.6.6\r\nx_forwarded_for: 6.6.6.6\r\nX-Forwarded-Proto: gopher\r\nX-Forwarded-Port: 666\r\nForwarded: for=6.6.6.6\r\nX-Real-IP: 6.6.6.6\r\n"
+
+test "a relay without a proxy tells the service who asks and drops what the visitor claims" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        w.relay.config.http_addr = std.sys.SocketAddr.unspecified(80)
+        let head = asked_with(mut w, FORGED)?
+        assert head.contains("\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: demo.tunnel.test\r\n")
+        assert !head.contains("6.6.6.6") && !head.contains("gopher") && !head.contains("666")
+    }
+}
+
+test "a relay behind a proxy keeps what the proxy says and adds what is missing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        w.relay.config.https = true
+        w.relay.config.http_addr = std.sys.SocketAddr.unspecified(80)
+        let kept = asked_with(mut w, "X-Forwarded-For: 198.51.100.7\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: app.test\r\n")?
+        assert kept.contains("X-Forwarded-For: 198.51.100.7\r\n") && kept.contains("X-Forwarded-Host: app.test\r\n")
+        assert !kept.contains("203.0.113.9") && !kept.contains("X-Forwarded-Host: demo")
+        assert asked_with(mut w, "")?.contains("\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: demo.tunnel.test\r\n")
+    }
+}
+
+test "a head that leaves no room for the added fields is refused as too large" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        assert asked_with(mut w, "X: ${"a".repeat(hemo.http1.MAX_HEAD - 100)}\r\n")?.starts_with("HTTP/1.1 431 ")
+        assert asked_with(mut w, "X: 1\r\n".repeat(hemo.http1.MAX_FIELDS - 2))?.starts_with("HTTP/1.1 431 ")
+        assert asked_with(mut w, "")?.starts_with("HTTP/1.1 200 ")
+    }
+}
+
 test "one tunnel cannot hold more than its share of open requests" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         for _ in 0..STREAMS { let _ = visit(mut w, w.relay.http_port(), get("/hold", "demo"))? }
@@ -602,7 +651,7 @@ test "one tunnel cannot hold more than its share of open requests" {
 }
 
 /// Sends long request heads for the first client and hangs up on each once it is sent.
-fn flood_heads(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn flood_heads(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let long = "a".repeat(30_000)
     for _ in 0..600 {
         let v = visit(mut w, w.relay.http_port(), "GET / HTTP/1.1\r\nHost: demo.tunnel.test\r\nX-Long: $long\r\n\r\n")?
@@ -619,7 +668,7 @@ fn most_queued(s: hemo.socks.Socks) -> u64 {
 }
 
 test "a client that stops reading cannot make the relay hoard memory" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stranger } {
         let w = build(0, MS / 5)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -642,7 +691,7 @@ test "a client that stops reading cannot make the relay hoard memory" {
 }
 
 /// Keeps a frozen client's link alive for `seconds` without letting it read anything.
-fn only_beat(mut w: World, seconds: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn only_beat(mut w: World, seconds: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let link = w.agents[0].link
     for n in 0..seconds {
         hemo.wire.push(mut w.agents[0].socks.slots[link].tx, .Ping(n))
@@ -652,7 +701,7 @@ fn only_beat(mut w: World, seconds: u64) needs { std.sys.Net, std.sys.Poll, std.
 }
 
 test "uploads that nobody reads are given up after a minute" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         w.frozen = true
@@ -675,7 +724,7 @@ test "uploads that nobody reads are given up after a minute" {
 }
 
 test "an answer sent before the upload ends does not cut the upload short" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         let v = visit(mut w, w.relay.http_port(), "POST /early HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: 1000000\r\n\r\nfirst")?
@@ -691,7 +740,7 @@ test "an answer sent before the upload ends does not cut the upload short" {
 }
 
 test "idle visitors neither lock clients out nor stay for long" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         let idle: Vec<u64> = []
@@ -709,7 +758,7 @@ test "idle visitors neither lock clients out nor stay for long" {
 }
 
 test "the inspector never takes the port of the app it inspects" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = build(CONTROL, 5 * MS)?
         defer w.close()
         let config = agent_config(w, "demo")
@@ -721,7 +770,7 @@ test "the inspector never takes the port of the app it inspects" {
 }
 
 test "a long link is not held back by a small window" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         let w = simulated(CONTROL, "demo")?
         defer w.close()
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 25 * MS })
@@ -735,7 +784,7 @@ test "a long link is not held back by a small window" {
 }
 
 /// A connected world on real sockets whose clock only moves when a test moves it.
-fn timeless() -> World needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn timeless() -> World needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let w = build(0, 5 * MS)?
     w.linger = MS / 5
     let config = agent_config(w, "demo")
@@ -746,7 +795,7 @@ fn timeless() -> World needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys
 }
 
 /// Runs real rounds, with the clock standing still, until `done` or far too long.
-fn settle(mut w: World, done: |view World| -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn settle(mut w: World, done: |view World| -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     for _ in 0..50_000 {
         if done(w) { return true }
         round(mut w)?
@@ -761,7 +810,7 @@ fn waiting(s: hemo.socks.Socks) -> u64 {
 }
 
 /// Runs real rounds until no bytes have moved for a good while.
-fn quiet(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn quiet(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let last: u64 = 0
     let same: u64 = 0
     while same < 30 {
@@ -780,7 +829,7 @@ fn sizes() -> Vec<u64> {
 }
 
 test "the client lets go of a service that answered and stopped reading" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test, Stranger } {
         let w = timeless()?
         defer w.close()
         w.deaf_origin = true
@@ -800,7 +849,7 @@ test "the client lets go of a service that answered and stopped reading" {
 }
 
 test "uploads that share a slow link all finish" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test, Stranger } {
         let w = timeless()?
         defer w.close()
         let body = "x".repeat(2_000_000)
@@ -827,7 +876,7 @@ test "a full link wakes its streams in turns" {
 }
 
 test "a client that takes nothing for a minute is dropped although it still pings" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test, Stranger } {
         let w = timeless()?
         defer w.close()
         w.frozen = true
@@ -844,7 +893,7 @@ test "a client that takes nothing for a minute is dropped although it still ping
 }
 
 test "window growth stays charged while visitors leave their answers unread" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test, Stranger } {
         let w = timeless()?
         defer w.close()
         w.deaf = true
@@ -866,7 +915,7 @@ test "window growth stays charged while visitors leave their answers unread" {
 }
 
 test "a slow reader keeps getting credit after its window has grown" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stranger } {
         let s = hemo.socks.Socks.open()?
         defer s.shutdown()
         let link = s.listen(std.sys.SocketAddr.localhost(0))?

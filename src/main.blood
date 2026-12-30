@@ -160,7 +160,7 @@ fn say(mut lines: Vec<str>) needs { std.sys.Stdio } {
     lines.clear()
 }
 
-fn serve(a: ServerArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { BadFlag, std.sys.IoError } {
+fn serve(a: ServerArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, hemo.socks.Peers } fails { BadFlag, std.sys.IoError } {
     let token = a.token.clone()
     if token.len() == 0 {
         let raw = std.sys.Random.bytes(24) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
@@ -184,7 +184,7 @@ fn connect(move config: hemo.agent.Config) -> u8 needs { std.sys.Net, std.sys.Po
     1
 }
 
-fn dispatch(c: Command) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } fails { BadFlag, std.sys.IoError } {
+fn dispatch(c: Command) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, hemo.socks.Peers } fails { BadFlag, std.sys.IoError } {
     match c {
         .Server(a) => {
             serve(a)?
@@ -210,7 +210,7 @@ fn dispatch(c: Command) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, 
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Stdio } {
     cli.run_as<Command>("hemo", "hemo 0.1.0", { c =>
-        try { dispatch(c)? } catch {
+        try { provide { std.os.Libc, hemo.socks.Peers.Live } { dispatch(c)? } } catch {
             BadFlag { why } => {
                 std.sys.Stdio.eprintln("hemo: $why")
                 2
