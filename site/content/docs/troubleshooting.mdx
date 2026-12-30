@@ -9,11 +9,16 @@ These pages start with `hemo:`. Anything else comes from your own service or fro
 
 | Status | Meaning | What to do |
 | --- | --- | --- |
+| 401 | The tunnel has a password | Enter the one the client was started with |
 | 404 | No client holds this name | Check that `hemo http` is running and compare the names |
 | 408 | The visitor stopped sending | Usually a bad connection on the visitor's side |
-| 502 | Nothing answered on the local port, or it did not answer in HTTP | Check that your service is running on the port you gave |
+| 502 | Your service is not running, or it did not answer in HTTP | The client prints the address it tried. Check that your service is running there |
 | 503 | Too many requests are open in this tunnel | Raise `--max-streams` on the relay |
 | 504 | Your service stopped reading an upload for 60 seconds | Check whether it hangs |
+
+## My service refuses the host name
+
+Development servers such as Vite answer "Blocked request" or "Invalid host" to names they do not know. Start the client with [`--host-header rewrite`](/docs/http#allow-the-public-host-name).
 
 ## The client says that the token is wrong
 
@@ -29,7 +34,7 @@ Check that the firewall lets port 7835 through, and that `relay.example.com` poi
 
 ## Links in my app point to http
 
-Your service sees plain HTTP. Caddy sets `X-Forwarded-Proto: https`. Tell your framework to trust that header.
+Your service sees plain HTTP. `X-Forwarded-Proto` says what the visitor used. Tell your framework to trust that header.
 
 ## A 502 takes a few seconds on Windows
 

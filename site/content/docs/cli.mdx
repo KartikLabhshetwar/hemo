@@ -15,24 +15,26 @@ Runs the relay.
 | `--token` | random, or `HEMO_TOKEN` | Shared by all clients. At least 16 characters |
 | `--http` | `127.0.0.1:8080` | Address for public HTTP |
 | `--control` | `0.0.0.0:7835` | Address for clients. TCP tunnels use the same IP |
-| `--https` | off | Print `https` URLs, for a relay behind a proxy |
+| `--https` | off | For a relay behind an HTTPS proxy. Prints `https` URLs and [trusts the proxy's headers](/docs/http#see-the-visitors-address) |
 | `--tcp-ports` | `20000-20999` | Public ports for TCP tunnels |
 | `--max-streams` | 256 | Open requests or connections per tunnel |
 
 ## hemo http
 
-`hemo http <port>` exposes a local HTTP service.
+`hemo http <port>` exposes a local HTTP service. `hemo http <host>:<port>` exposes [one on another machine](/docs/http#reach-another-machine-or-container).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `-s`, `--server` | `localhost`, or `HEMO_SERVER` | The relay, with an optional `:port` |
 | `-t`, `--token` | `HEMO_TOKEN` | The relay's token |
 | `--subdomain` | random | Name to ask for |
+| `--basic-auth` | `HEMO_BASIC_AUTH` | [Password](/docs/http#ask-for-a-password) for visitors, as `user:password` |
+| `--host-header` | unchanged | [`Host` header](/docs/http#allow-the-public-host-name) for your service. `rewrite` sends its own address |
 | `--inspect-port` | 4040 | Port of [the inspector](/docs/http#inspect-and-replay-requests). 0 turns it off |
 
 ## hemo tcp
 
-`hemo tcp <port>` exposes a local TCP service.
+`hemo tcp <port>` or `hemo tcp <host>:<port>` exposes a TCP service.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

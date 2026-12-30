@@ -8,6 +8,7 @@ https://demo.tunnel.example.com -> localhost:3000
 ```
 
 - HTTP, WebSockets, server-sent events and raw TCP
+- A password on any HTTP tunnel
 - A local page at `localhost:4040` that shows requests and replays them
 - macOS, Linux and Windows
 - Written in [Blood](https://github.com/anomalyco/blood)
