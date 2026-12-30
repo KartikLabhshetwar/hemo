@@ -178,15 +178,49 @@ fn minor_version(rx: [u8], at: u64, end: u64) -> u8 fails { BadMessage } {
     }
 }
 
-/// Whether a head that already parsed carries the field `name`.
-pub fn has_field(rx: [u8], end: u64, name: str) -> bool {
+/// The first value of the field `name` in a head that already parsed.
+pub fn field(rx: [u8], end: u64, name: str) -> Option<Span> {
     let at = std.bytes.find_byte(rx, 0, end, '\n') + 1
     while at < end {
+        let next = std.bytes.find_byte(rx, at, end, '\n') + 1
         let colon = std.bytes.find_byte(rx, at, end, ':')
-        if colon < end && same(rx, Span { from: at, to: colon }, name) { return true }
-        at = std.bytes.find_byte(rx, at, end, '\n') + 1
+        if colon < next && same(rx, Span { from: at, to: colon }, name) { return .Some(trim(rx, Span { from: colon + 1, to: next - 2 })) }
+        at = next
     }
-    false
+    .None
+}
+
+/// Whether a field is called `lit` (lowercase), counting `_` as `-` because many servers do.
+pub fn named(name: [u8], lit: str) -> bool {
+    let want: [u8] = lit
+    if name.len() != want.len() { return false }
+    for i in 0..want.len() {
+        let b = if name[i] == '_' { '-' } else { std.text.ascii_lower(name[i]) }
+        if b != want[i] { return false }
+    }
+    true
+}
+
+/// Copies a head that already parsed, with the lines `put` in front of its fields and without those that `drop` picks.
+pub fn rewrite(rx: [u8], end: u64, put: [u8], drop: |[u8]| -> bool) -> std.bytes.Bytes fails { BadMessage } {
+    let start = std.bytes.find_byte(rx, 0, end, '\n') + 1
+    let out = std.bytes.Bytes.with_capacity(end + put.len())
+    out.push_bytes(rx[0..start])
+    out.push_bytes(put)
+    let count = std.bytes.count_byte(put, '\n')
+    let at = start
+    while at < end - 2 {
+        let next = std.bytes.find_byte(rx, at, end, '\n') + 1
+        let colon = std.bytes.find_byte(rx, at, next, ':')
+        if !drop(rx[at..colon]) {
+            count += 1
+            out.push_bytes(rx[at..next])
+        }
+        at = next
+    }
+    out.push_str("\r\n")
+    if out.len() > MAX_HEAD || count > MAX_FIELDS { fail BadMessage { status: 431 } }
+    out
 }
 
 const FIRST_CHUNK: ChunkStep = .Size { value: 0, digits: 0 }
@@ -364,6 +398,7 @@ pub fn valid_label(s: str) -> bool {
 pub fn reason(status: u16) -> str {
     match status {
         400 => "Bad Request"
+        401 => "Unauthorized"
         404 => "Not Found"
         403 => "Forbidden"
         408 => "Request Timeout"
@@ -383,6 +418,7 @@ pub fn push_reply(mut out: std.bytes.Bytes, status: u16, content_type: str, body
     out.push_u64(status.to_u64())
     out.push_str(" ${reason(status)}\r\nContent-Type: $content_type\r\nContent-Length: ")
     out.push_u64(body.len())
+    if status == 401 { out.push_str("\r\nWWW-Authenticate: Basic realm=\"hemo\", charset=\"UTF-8\"") }
     out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n")
     out.push_bytes(body)
 }

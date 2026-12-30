@@ -142,3 +142,28 @@ test "only a single valid label under the domain names a tunnel" {
     assert label_of("demo.example.com:80x", "example.com") == .None
     assert label_of("", "example.com") == .None
 }
+
+fn rewritten(text: str, put: str, dropped: str) -> str fails { BadMessage } {
+    rewrite(text, text.len(), put, { name => named(name, dropped) })?.to_str() ?? ""
+}
+
+test "a rewritten head loses every spelling of a field and keeps the rest byte for byte" {
+    let text = "GET /a HTTP/1.1\r\nHost: a.b\r\nX-Real: 1\r\nx_real:2\r\nX-Really:  3 \r\nX-REAL:\r\n\r\n"
+    assert rewritten(text, "X-Real: 9\r\n", "x-real")? == "GET /a HTTP/1.1\r\nX-Real: 9\r\nHost: a.b\r\nX-Really:  3 \r\n\r\n"
+    assert rewritten(text, "", "absent")? == text
+}
+
+test "a head that would grow past the limits is refused" {
+    let wide = "GET / HTTP/1.1\r\nHost: a.b\r\nX: ${"a".repeat(MAX_HEAD - 40)}\r\n\r\n"
+    assert (try rewritten(wide, "Y: 1234567890\r\n", "none")) is .Err(e) && e.status == 431
+    let many = "GET / HTTP/1.1\r\nHost: a.b\r\n${"X: 1\r\n".repeat(MAX_FIELDS - 1)}\r\n"
+    assert rewritten(many, "", "none")? == many
+    assert (try rewritten(many, "Y: 1\r\n", "none")) is .Err(_)
+}
+
+test "a field is found by its whole name and without the space around its value" {
+    let text = "GET / HTTP/1.1\r\nHost: a.b\r\nAuth: no\r\nAuthorization:  Basic eA== \r\nEmpty:\r\n\r\n"
+    assert field(text, text.len(), "authorization") is .Some(v) && text[v.from..v.to] == "Basic eA=="
+    assert field(text, text.len(), "empty") is .Some(e) && e.from == e.to
+    assert field(text, text.len(), "a.b") is .None
+}

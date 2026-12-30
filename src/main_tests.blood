@@ -10,3 +10,19 @@ test "a target is a port alone or a host and a port" {
     assert local_target("[::1]:3000")? == ("::1", 3000)
     for text in ["", "0", "65536", "web", "web:", ":3000", "web:0", "::1:3000", "[web]:3000", "http://web:3000", "we b:3000", "web:3000/path", "web\r\n:3000"] { assert refused(text) }
 }
+
+test "a login needs a user and a password that is not too short" {
+    check_login("ann:12345678")?
+    check_login("ann::2345678")?
+    for text in ["ann", ":12345678", "ann:1234567", "12345678:", ""] { assert (try check_login(text)) is .Err(_) }
+}
+
+test "a login that is refused is not repeated in the message" {
+    assert (try check_login("ann:secret")) is .Err(e) && !e.why.contains("secret")
+}
+
+test "a host header is one word" {
+    assert host_header("rewrite", "localhost:3000")? == "localhost:3000"
+    assert host_header("app.test:80", "localhost:3000")? == "app.test:80"
+    for text in ["a b", "a\r\nX: 1", "a\t"] { assert (try host_header(text, "")) is .Err(_) }
+}

@@ -1,6 +1,7 @@
 namespace hemo.auth
 
 pub const MIN_TOKEN: u64 = 16
+pub const MIN_PASSWORD: u64 = 8
 
 pub struct Claim {
     pub server_nonce: Vec<u8>
@@ -47,6 +48,14 @@ pub fn prove(token: str, c: Claim) -> Vec<u8> { tag(token, claim_transcript(c)) 
 
 pub fn verify(token: str, c: Claim, proof: [u8]) -> bool {
     std.crypto.hmac_sha256_verify(token, claim_transcript(c), proof)
+}
+
+/// Whether the value of an `Authorization` field carries the login `USER:PASSWORD`.
+pub fn admits(login: str, value: [u8]) -> bool {
+    let scheme = "Basic "
+    if value.len() <= scheme.len() || !std.bytes.eq_ignore_ascii_case(value, 0, scheme.len(), scheme) { return false }
+    let given = std.enc.base64_decode_vec(std.bytes.trim_ascii(value[scheme.len()..]), .Standard) ?? return false
+    std.crypto.ct_eq(given, login)
 }
 
 /// The relay's answer, so a client can tell its own relay from an impostor.

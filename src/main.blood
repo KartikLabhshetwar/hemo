@@ -36,6 +36,10 @@ pub struct ClientArgs {
 pub struct NameArgs {
     @cli.Command(help: "Subdomain to ask for; random when left out")
     subdomain: str = ""
+    @cli.Command(env: "HEMO_BASIC_AUTH", help: "Ask visitors for this USER:PASSWORD")
+    basic_auth: str = ""
+    @cli.Command(help: "Host header your service gets; 'rewrite' sends its own address")
+    host_header: str = ""
     @cli.Command(help: "Port of the local inspector page; 0 turns it off")
     inspect_port: u16 = 4040
 }
@@ -136,6 +140,21 @@ fn agent_config(a: ClientArgs, kind: hemo.wire.Kind) -> hemo.agent.Config fails 
     }
 }
 
+fn check_login(login: str) fails { BadFlag } {
+    let colon = login.find(":") ?? 0
+    if colon == 0 || login.len() - colon - 1 < hemo.auth.MIN_PASSWORD {
+        fail BadFlag { why: "--basic-auth and HEMO_BASIC_AUTH take USER:PASSWORD, with ${hemo.auth.MIN_PASSWORD} characters or more in the password" }
+    }
+}
+
+fn host_header(text: str, target: str) -> str fails { BadFlag } {
+    if text == "rewrite" { return target.clone() }
+    for b in std.bytes.of_str(text) {
+        if b <= ' ' || b > '~' { fail BadFlag { why: "$text is not a Host header" } }
+    }
+    text.clone()
+}
+
 fn say(mut lines: Vec<str>) needs { std.sys.Stdio } {
     for line in lines { std.sys.Stdio.eprintln(line) }
     lines.clear()
@@ -176,6 +195,9 @@ fn dispatch(c: Command) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, 
             if n.subdomain.len() > 0 && !hemo.http1.valid_label(n.subdomain) { fail BadFlag { why: "a subdomain is 1 to 63 lowercase letters, digits or hyphens" } }
             config.name = n.subdomain.clone()
             config.inspect_port = n.inspect_port
+            config.host_header = host_header(n.host_header, config.local())?
+            if n.basic_auth.len() > 0 { check_login(n.basic_auth)? }
+            config.login = n.basic_auth.clone()
             connect(move config)?
         }
         .Tcp(a, p) => {
