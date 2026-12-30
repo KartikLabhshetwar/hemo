@@ -28,4 +28,5 @@ done
 
 hemo server --domain "${name#*.}" --https --http "127.0.0.1:$public" --control "127.0.0.1:$control" >/dev/null 2>&1 &
 sleep 1
-hemo http "$service" --server "127.0.0.1:$control" --subdomain "${name%%.*}" "$@"
+hemo http "$service" --server "127.0.0.1:$control" --subdomain "${name%%.*}" "$@" &
+wait $!
