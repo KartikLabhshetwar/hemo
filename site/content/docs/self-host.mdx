@@ -89,6 +89,26 @@ hemo http 3000
 </Step>
 </Steps>
 
+## Use another domain for one tunnel
+
+A tunnel can also answer on a name outside your wildcard, such as `app.customer.com`. The proxy translates that name into an ordinary subdomain:
+
+```txt title="/etc/caddy/Caddyfile"
+app.customer.com {
+	reverse_proxy 127.0.0.1:8080 {
+		header_up Host shop.tunnel.example.com
+	}
+}
+```
+
+Point the DNS record of `app.customer.com` at the server, open port 80 so that Caddy can get an ordinary certificate, and start the client with that subdomain:
+
+```sh
+hemo http 3000 --subdomain shop --host-header app.customer.com
+```
+
+Your service then sees the customer's name. Only you can add such a name, because it is written on the server. Clients cannot claim one.
+
 ## Use Cloudflare Tunnel instead of Caddy
 
 If Cloudflare manages your domain, its tunnel can replace Caddy, the certificate and the open port 443. Create a tunnel on the server:

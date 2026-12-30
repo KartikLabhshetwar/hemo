@@ -67,7 +67,7 @@ An empty name or port 0 asks the relay to choose. The relay records each name an
 
 Each public HTTP request or TCP connection is one stream. The relay sends `Open` with a number higher than every earlier one on that connection. `End` says that the sender has no more bytes. `Reset` ends both directions at once. Frames for a stream that already ended are ignored. Frames for a stream that was never opened close the connection.
 
-On an HTTP tunnel, each request head or response head is alone in one `Data` frame. Body bytes follow unchanged, with any chunk framing kept. Both sides parse every head and follow the body framing, so a message cannot run into the next one. After a `101` response, the stream carries raw bytes.
+On an HTTP tunnel, each request head or response head is alone in one `Data` frame. The relay sets the `X-Forwarded-` headers before it sends a request head. Body bytes follow unchanged, with any chunk framing kept. Both sides parse every head and follow the body framing, so a message cannot run into the next one. After a `101` response, the stream carries raw bytes.
 
 ## Flow control
 

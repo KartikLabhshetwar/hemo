@@ -8,11 +8,12 @@ description: The bounds that keep one visitor or client from harming the rest.
 | Open requests or connections per tunnel | 256, set with `--max-streams` | 503 |
 | Tunnels per relay | 1024 | The client is refused |
 | Visitor connections per relay | 8192 | New connections are closed |
-| Request or response head | 32 KiB and 128 fields | 431 or 502 |
+| Request or response head, with the headers hemo adds | 32 KiB and 128 fields | 431 or 502 |
 | Time to send a request head | 10 seconds | 408 |
 | New connection that sends nothing | 10 seconds | Closed |
 | Idle connection between requests | 180 seconds | Closed |
 | Request body that stops arriving | 60 seconds | 408 |
+| Service that does not accept a connection | 10 seconds for each of its addresses | 502 |
 | Service that stops reading an upload | 60 seconds, or 15 minutes for WebSockets and TCP | 504, or closed |
 | Visitor that stops reading a response | 60 seconds | Closed |
 | Client that stops reading | 60 seconds | Its tunnel is closed |

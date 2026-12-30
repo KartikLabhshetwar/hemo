@@ -1,6 +1,6 @@
 ---
 title: Web services
-description: Give a local HTTP service a public URL, inspect its traffic and replay requests.
+description: Give a local HTTP service a public URL, protect it with a password, inspect its traffic and replay requests.
 ---
 
 ```sh
@@ -9,17 +9,43 @@ hemo http 3000 --subdomain demo
 
 Without `--subdomain`, the relay picks a random name. The client keeps its name when it reconnects.
 
-Paths, headers and bodies reach your service unchanged. That includes streaming responses, server-sent events, chunked uploads and WebSockets.
+Paths and bodies reach your service unchanged, and so do headers apart from the ones on this page. That includes streaming responses, server-sent events, chunked uploads and WebSockets.
+
+To share several services, run the command once for each. Every client gets its own name and its own inspector.
+
+## Ask for a password
+
+```sh
+export HEMO_BASIC_AUTH='ann:a long password'
+hemo http 3000
+```
+
+Browsers then ask visitors for the user name and the password, which needs 8 characters or more. Everyone else gets a 401, and their requests never reach your service. The client prints `with a password` next to the URL when this is on.
+
+The client checks the password, so the relay does not need to know it. `--basic-auth` does the same, but other users of your machine can see it in the list of processes.
+
+Your service does not see the `Authorization` header while this is on. If it uses that header for its own login, leave the password off. Use HTTPS for the public URL, because browsers send the password with every request.
 
 ## Allow the public host name
 
-Your service sees the public name in the `Host` header, such as `demo.tunnel.example.com`. Some development servers refuse names they do not know. Vite, for example, needs this:
+Your service sees the public name in the `Host` header, such as `demo.tunnel.example.com`. Some development servers refuse names they do not know, for example Vite and Django. This sends them the name they expect:
 
-```ts title="vite.config.ts"
-export default {
-  server: { allowedHosts: ['.tunnel.example.com'] },
-};
+```sh
+hemo http 5173 --host-header rewrite
 ```
+
+`rewrite` stands for the address you forward to, here `localhost:5173`. You can also write a name, such as `--host-header app.test`. The public name stays available in `X-Forwarded-Host`.
+
+Some frameworks compare `Host` with the `Origin` header of a form and then refuse it. In Django, add the public URL to `CSRF_TRUSTED_ORIGINS`.
+
+## Reach another machine or container
+
+```sh
+hemo http 192.168.1.20:8080
+hemo http web:80
+```
+
+The client connects to that address instead of `localhost`. If a container moves to a new address, the client looks its name up again after the first request that fails. The connection to the other machine is plain HTTP.
 
 ## Inspect and replay requests
 
@@ -33,4 +59,17 @@ The page listens on `127.0.0.1` and refuses other host names, so a website in yo
 
 ## See the visitor's address
 
-Your service sees every connection arrive from `localhost`. Caddy adds the visitor's address in `X-Forwarded-For`.
+Your service sees every connection arrive from the client. These headers say where a request really came from:
+
+| Header | Holds |
+| --- | --- |
+| `X-Forwarded-For` | The visitor's address |
+| `X-Forwarded-Proto` | `http` or `https` |
+| `X-Forwarded-Host` | The name the visitor asked for |
+
+Who sets them depends on the relay:
+
+- **Behind a proxy**, the relay passes on what the proxy says and adds what is missing. Caddy sets all three. The relay assumes a proxy when it runs with `--https`, or when `--http` is an address on its own machine, as it is by default.
+- **Open to the internet**, the relay sets them itself. It removes every `X-Forwarded-` header, `Forwarded` and `X-Real-IP` that a visitor sends, so nobody can pretend to come from another address.
+
+If the proxy runs on another machine or in another container, start the relay with `--https`, or it treats the proxy as the visitor. Without a proxy, `X-Forwarded-For` is left out for visitors who use IPv6, because Blood cannot tell their address yet.

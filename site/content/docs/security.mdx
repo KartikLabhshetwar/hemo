@@ -41,11 +41,16 @@ Everyone with the token can open tunnels. None of them can take a name or port t
 
 ## Remember that a tunnel is public
 
-hemo adds no login. Anyone who knows or guesses the URL can reach your service, so do not rely on a random name to hide it.
+Anyone who knows or guesses the URL can reach your service, so do not rely on a random name to hide it. For HTTP, [ask for a password](/docs/http#ask-for-a-password). It crosses the link to your machine with each request, so [encrypt the link](#encrypt-the-link) if that matters to you. hemo does not slow down someone who guesses, so choose a long one.
+
+A TCP tunnel has no password. Your service needs its own.
+
+`hemo http web:80` opens a door from the internet to another machine in your network. The client chooses that machine, and neither the relay nor a visitor can change it.
 
 ## What the relay defends against
 
 - It parses every request and response head and refuses ambiguous ones, such as a message with both `Content-Length` and `Transfer-Encoding`. One visitor's bytes cannot become part of another visitor's request.
+- It does not let a visitor forge [the headers that name their address](/docs/http#see-the-visitors-address), unless you put it behind a proxy, which then has that job.
 - It checks the length of every frame before it reads the content.
 - [Its limits](/docs/limits) bound how much memory a visitor or a client can make it hold.
 
