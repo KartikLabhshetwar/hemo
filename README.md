@@ -10,6 +10,7 @@ https://demo.tunnel.example.com -> localhost:3000
 - HTTP, WebSockets, server-sent events and raw TCP
 - A password on any HTTP tunnel
 - A local page at `localhost:4040` that shows requests and replays them
+- Passwords for visitors, `Host` header rewriting and services on other machines
 - macOS, Linux and Windows
 - Written in [Blood](https://github.com/anomalyco/blood)
 
@@ -43,7 +44,13 @@ Open a tunnel in a second terminal, then visit `http://demo.localhost:8080`.
 hemo http 3000 --subdomain demo --token <token>
 ```
 
-To let other people in, pick what fits:
+To get a public link from your own computer, without a server, a domain or an account:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/share.sh | bash -s 3000
+```
+
+The link goes through the free service [localhost.run](https://localhost.run), which is slow. [Share from your computer](https://hemo.kartik-labhshetwar.workers.dev/docs/share) explains it. For something faster and lasting, pick what fits:
 
 | You have | Guide |
 | --- | --- |
@@ -56,32 +63,38 @@ To let other people in, pick what fits:
 Copy this into Claude Code, Codex, Cursor or another coding agent:
 
 ```txt
-Set up hemo on this machine, so that I can share a local port at a URL.
+Set up hemo on this machine, so that I can share a local port at a public URL.
 hemo is a self-hosted ngrok alternative. One program is both the relay
 (`hemo server`) and the client (`hemo http` and `hemo tcp`).
 
 1. Read https://hemo.kartik-labhshetwar.workers.dev/llms-full.txt
    It holds all the docs.
 2. Ask me which port to share, and which of these I have:
-   a. nothing yet, I only want to try it on this machine
-   b. a server with a public IP address, but no domain
-   c. a server and a domain
-   d. a relay that already runs
+   a. only this machine, and I want a public link right now
+   b. only this machine, and I want to try hemo without going public
+   c. a server with a public IP address, but no domain
+   d. a server and a domain
+   e. a relay that already runs
+   Ask too if visitors should need a password.
 3. If `hemo --version` fails, install it. Check flags with `hemo http --help`.
    macOS and Linux: curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/install.sh | sh
    Windows: irm https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/install.ps1 | iex
-4. Follow the page for my case: a. Quickstart, b. Without a domain,
-   c. Host a relay, d. Web services or TCP services.
+4. Follow the page for my case: a. Share from your computer, b. Quickstart,
+   c. Without a domain, d. Host a relay, e. Web services or TCP services.
+   If my service refuses the public host name, add `--host-header rewrite`.
 5. Request the URL yourself and check that my service answers. Then tell me
    the URL, the address of the inspector, and how to stop hemo.
 
 Rules:
-- Make the token yourself with `openssl rand -hex 24`, and give it to the relay
-  and the client in the HEMO_TOKEN variable. Do not print it or commit it.
-- In case a, start the relay with `--control 127.0.0.1:7835`.
+- If a page needs a token, make it with `openssl rand -hex 24` and give it to
+  the relay and the client in the HEMO_TOKEN variable. Do not print or commit it.
+- Put a visitor password in HEMO_BASIC_AUTH, as USER:PASSWORD.
+- If the relay runs on this machine, start it with `--control 127.0.0.1:7835`.
+- Share a built site, not a development server, which can expose source code.
 - Ask me before you use sudo, change DNS or a firewall, or expose a port to
   the internet. Anyone with the URL can reach that port.
-- Tell me that the link between client and relay is not encrypted.
+- Tell me who can read the traffic: localhost.run in case a, and in cases c to e
+  anyone between client and relay, because that link is not encrypted.
 ```
 
 ## Before you rely on it

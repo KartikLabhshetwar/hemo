@@ -211,7 +211,7 @@ fn dispatch(c: Command) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, 
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Stdio } {
-    cli.run_as<Command>("hemo", "hemo 0.1.0", { c =>
+    cli.run_as<Command>("hemo", "hemo 0.2.0", { c =>
         try { provide { std.os.Libc, hemo.socks.Peers.Live } { dispatch(c)? } } catch {
             BadFlag { why } => {
                 std.sys.Stdio.eprintln("hemo: $why")

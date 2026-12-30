@@ -103,6 +103,11 @@ GET /docs/quickstart 200 1ms`,
       href: '/docs/quickstart',
     },
     {
+      title: 'Share from your computer',
+      description: 'Get a public link with one command. No server, no domain.',
+      href: '/docs/share',
+    },
+    {
       title: 'Set up with an AI agent',
       description: 'Copy one prompt into Claude Code, Codex or Cursor.',
       href: '/docs/agents',

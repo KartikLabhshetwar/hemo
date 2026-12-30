@@ -88,19 +88,25 @@ The name changes each time you start `cloudflared`. Cloudflare offers quick tunn
 
 ## Use localhost.run
 
-[localhost.run](https://localhost.run) does the same job over SSH, so there is nothing to install. Its free tier is slow and changes the name from time to time.
+[localhost.run](https://localhost.run) does the same job over SSH. On macOS and Linux, [one command](/docs/share) does all of this for you. By hand, start with:
 
 ```sh
 ssh -R 80:127.0.0.1:8080 nokey@localhost.run
 ```
 
-It prints a name such as `abc123.app.lhr.life`. Split it at the first dot:
+It prints a name such as `abc123.app.lhr.life`. Split it at the first dot. Start the relay in a second terminal and copy the token that it prints:
 
 ```sh
-export HEMO_TOKEN=$(openssl rand -hex 24)
-hemo server --domain app.lhr.life --https --control 127.0.0.1:7835 &
-hemo http 3000 --subdomain abc123
+hemo server --domain app.lhr.life --https --control 127.0.0.1:7835
 ```
+
+Then open the tunnel in a third:
+
+```sh
+hemo http 3000 --subdomain abc123 --token <the token>
+```
+
+The free tier is slow, and it changes the name from time to time.
 
 ## Use your own domain without a server
 

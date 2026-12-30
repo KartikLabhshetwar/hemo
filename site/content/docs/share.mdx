@@ -1,0 +1,50 @@
+---
+title: Share from your computer
+description: Get a public link to a local port with one command, without a server, a domain or an account.
+---
+
+[Install hemo](/docs/install) and start your service. Then run this on macOS or Linux, with the port of your service:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/share.sh | bash -s 3000
+```
+
+```txt title="Output"
+inspect at http://localhost:4040
+https://abc123.app.lhr.life -> localhost:3000
+```
+
+Send the second address to anyone. Open the first one to see each request and replay it. Press Ctrl+C to stop, and the link is gone.
+
+## Ask for a password
+
+Anyone with the link can open it. To let in only people who know a password:
+
+```sh
+export HEMO_BASIC_AUTH='ann:a long password'
+curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/share.sh | bash -s 3000
+```
+
+## Vite and other development servers
+
+Some development servers refuse names they do not know. You can pass any option of `hemo http` after the port:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/share.sh | bash -s 5173 --host-header rewrite
+```
+
+A development server can expose your source code. For a link that you give to strangers, share the finished site instead, for example with `npm run build` and `npm run preview`.
+
+## How it works
+
+Your computer has no public address, so something public has to pass visitors on. [The script](https://github.com/KartikLabhshetwar/hemo/blob/main/share.sh) uses [localhost.run](https://localhost.run) for that, over SSH. The relay, the client and the inspector all run on your computer.
+
+- **It is slow.** The free tier of localhost.run limits the speed. A small page can take several seconds.
+- **It does not last.** The address is new each time, and localhost.run changes it from time to time. If the link stops working, run the command again.
+- **It is not private.** localhost.run holds the certificate, so it can read the traffic.
+
+For a fast address that stays the same, [host a relay](/docs/self-host), or see what you can do [without a domain](/docs/no-domain).
+
+## On Windows
+
+The script needs Bash. In PowerShell, follow [the steps by hand](/docs/no-domain#use-localhostrun).
