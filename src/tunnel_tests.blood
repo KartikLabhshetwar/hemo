@@ -405,6 +405,23 @@ test "requests are answered whole while reads and writes are short, late and ref
     }
 }
 
+test "a body larger than the window keeps exact credit through partial writes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 4 })
+        let body = std.bytes.Bytes.new()
+        for n in 0..600_000 { body.push_byte((n * 7 % 251).to_u8()) }
+        let v = visit(mut w, w.relay.http_port(), "POST /echo HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: ${body.len()}\r\n\r\n")?
+        say(mut w, v, body)
+        let want = body.len() + "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n".len()
+        assert wait_for(mut w, 600 * SECOND, { w => w.outside.slots[v].rx.len() >= want })?
+        let got = w.outside.slots[v].rx.view_of()
+        assert got[got.len() - body.len()..].eq(body)
+        assert live(w, 0)
+    }
+}
+
 test "one tunnel cannot hold more than its share of open requests" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
         let w = simulated(CONTROL, "demo")?
