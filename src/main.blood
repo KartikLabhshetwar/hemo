@@ -24,8 +24,8 @@ pub struct ServerArgs {
 
 @derive(cli.Command)
 pub struct ClientArgs {
-    @cli.Command(positional: true, help: "Local port to expose")
-    port: u16
+    @cli.Command(positional: true, help: "Local port to expose, or HOST:PORT for another machine")
+    target: str
     @cli.Command(short: "s", env: "HEMO_SERVER", help: "Relay host, with an optional :port")
     server: str = "localhost"
     @cli.Command(short: "t", env: "HEMO_TOKEN", help: "The relay's shared token")
@@ -51,9 +51,9 @@ pub struct RemoteArgs {
 pub enum Command {
     @cli.Command(help: "Run the public relay")
     Server(ServerArgs)
-    @cli.Command(help: "Expose a local HTTP port at a public URL")
+    @cli.Command(help: "Expose a local HTTP service at a public URL")
     Http(ClientArgs, NameArgs)
-    @cli.Command(help: "Expose a local TCP port at a public port")
+    @cli.Command(help: "Expose a local TCP service at a public port")
     Tcp(ClientArgs, RemoteArgs)
 }
 
@@ -70,6 +70,26 @@ fn port_number(text: str) -> u16 fails { BadFlag } {
     let n = std.num.parse_u64(text) ?? 0
     if n == 0 || n > 65535 { fail BadFlag { why: "$text is not a port" } }
     n.to_u16()
+}
+
+/// Splits `PORT`, `HOST:PORT` or `[IPV6]:PORT`.
+fn local_target(text: str) -> (str, u16) fails { BadFlag } {
+    let bad = BadFlag { why: "$text is not a PORT or a HOST:PORT" }
+    let parts = text.split(":")
+    if parts.len() == 1 { return ("localhost", port_number(text)?) }
+    let last = parts[parts.len() - 1].clone()
+    let host = text[..text.len() - last.len() - 1].clone()
+    let port = port_number(last)?
+    if host.starts_with("[") && host.ends_with("]") {
+        let inner = host[1..host.len() - 1]
+        let _ = std.sys.Ipv6Addr.parse(inner) catch { std.Malformed { .. } => fail bad }
+        return (inner.clone(), port)
+    }
+    for b in std.bytes.of_str(host) {
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_') { fail bad }
+    }
+    if host.len() == 0 { fail bad }
+    (std.text.ascii_lower_str(host), port)
 }
 
 fn port_range(text: str) -> (u16, u16) fails { BadFlag } {
@@ -103,7 +123,7 @@ fn relay_config(a: ServerArgs, token: str) -> hemo.relay.Config fails { BadFlag 
 
 fn agent_config(a: ClientArgs, kind: hemo.wire.Kind) -> hemo.agent.Config fails { BadFlag } {
     if a.token.len() == 0 { fail BadFlag { why: "pass the relay's token with --token or HEMO_TOKEN" } }
-    if a.port == 0 { fail BadFlag { why: "0 is not a port" } }
+    let (local_host, local_port) = local_target(a.target)?
     let colon = std.bytes.find_byte(a.server, 0, a.server.len(), ':')
     let relay_port = if colon < a.server.len() { port_number(a.server[colon + 1..])? } else { CONTROL_PORT }
     hemo.agent.Config {
@@ -111,7 +131,8 @@ fn agent_config(a: ClientArgs, kind: hemo.wire.Kind) -> hemo.agent.Config fails 
         relay_port,
         token: a.token.clone(),
         kind,
-        local_port: a.port,
+        local_host,
+        local_port,
     }
 }
 

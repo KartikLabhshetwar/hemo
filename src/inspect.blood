@@ -48,7 +48,7 @@ struct Summary {
 @derive(std.Json)
 struct Listing {
     address: str
-    local_port: u16
+    local: str
     requests: Vec<Summary>
 }
 
@@ -156,7 +156,7 @@ fn json(body: str) -> Reply { .Page { content_type: "application/json", body: bo
 /// Only pages served from this address may ask, which stops DNS rebinding and other sites.
 fn is_local(host: str, port: u16) -> bool { host == "localhost:$port" || host == "127.0.0.1:$port" }
 
-pub fn Log.reply(l: Log, bytes: [u8], end: u64, port: u16, address: str, local_port: u16, now: u64) -> Reply {
+pub fn Log.reply(l: Log, bytes: [u8], end: u64, port: u16, address: str, local: str, now: u64) -> Reply {
     let h = hemo.http1.parse_request(bytes, end) ?? return .Refuse { status: 400, why: "bad request" }
     let method = std.bytes.to_str(bytes[h.method.from..h.method.to]) ?? ""
     let target = std.bytes.to_str(bytes[h.target.from..h.target.to]) ?? ""
@@ -168,7 +168,7 @@ pub fn Log.reply(l: Log, bytes: [u8], end: u64, port: u16, address: str, local_p
         for n in 0..l.kept.len() {
             if slot(l, l.last - n) is .Some(at) { requests.push(summary(l.kept[at], now)) }
         }
-        return json(std.json.encode(Listing { address: address.clone(), local_port, requests }))
+        return json(std.json.encode(Listing { address: address.clone(), local: local.clone(), requests }))
     }
     if method == "GET" && target.starts_with("/api/requests/") {
         let id = std.num.parse_u64(target["/api/requests/".len()..]) ?? 0
