@@ -1,0 +1,56 @@
+---
+title: Benchmarks
+description: hemo measured against frp, bore and chisel on the same machine.
+---
+
+hemo uses far less memory than frp and chisel, and moves large files fastest on a short link. [bore](https://github.com/ekzhang/bore) answers small requests faster, and it wins when one tunnel carries many downloads at once over a long link.
+
+Each value is the median of 5 runs, with the lowest and highest in parentheses. No request failed.
+
+## On a long link
+
+The visitor is 20 ms from the relay and the relay is 40 ms from your machine, there and back, at 1 Gbit/s. This is closest to real use.
+
+| | Direct | hemo | frp | bore | chisel |
+| --- | --- | --- | --- | --- | --- |
+| Median latency, 500 requests/s | 60.1 ms | 60.2 ms | 60.3 ms | 60.2 ms | 60.2 ms |
+| 99th percentile, 500 requests/s | 120 ms | **92 ms** (91 to 92) | 134 ms (130 to 139) | 278 ms (278 to 281) | 132 ms (132 to 134) |
+| Median latency during a large download | 61 ms | 77 ms (77 to 78) | 74 ms (73 to 75) | 65 ms (65 to 66) | **61 ms** (61 to 61) |
+| One 64 MB download | 35 MB/s | 54 MB/s (54 to 55) | **56 MB/s** (56 to 56) | 43 MB/s (43 to 45) | 44 MB/s (44 to 44) |
+| Eight at once | 108 MB/s | 68 MB/s (68 to 68) | 66 MB/s (66 to 67) | **108 MB/s** (81 to 108) | 63 MB/s (62 to 63) |
+
+No tunnel adds noticeable delay to an ordinary request. A tunnel can beat the direct path because a relay in the middle lets TCP speed up sooner on each half.
+
+hemo, frp and chisel send everything through one connection. One TCP connection fills a long link less well than eight do, so bore wins the last row. It opens one connection for each visitor.
+
+## Without network delay
+
+Here the tunnel itself is the limit. In practice you will not notice these differences.
+
+| | Direct | hemo | frp | bore | chisel |
+| --- | --- | --- | --- | --- | --- |
+| Requests/s, 1 connection | 27,710 | 8,526 (8,324 to 8,705) | 5,405 (5,332 to 5,510) | **11,860** (11,590 to 12,060) | 8,185 (8,085 to 8,415) |
+| Requests/s, 64 connections | 55,680 | 24,640 (24,130 to 25,050) | 16,000 (15,370 to 16,630) | **33,210** (32,410 to 34,400) | 23,940 (23,650 to 26,280) |
+| Requests/s, a new connection each | 17,570 | 9,152 (8,776 to 9,478) | 8,891 (8,396 to 9,166) | 4,489 (4,197 to 4,679) | 4,286 (3,914 to 5,050) |
+| One 512 MB download | 3,948 MB/s | **1,917 MB/s** (1,702 to 2,091) | 597 MB/s (533 to 603) | 883 MB/s (785 to 892) | 280 MB/s (275 to 314) |
+| Added median latency, 1 connection | | 0.08 ms | 0.14 ms | 0.05 ms | 0.08 ms |
+
+hemo and chisel are level at 64 connections, and hemo and frp are level for new connections, because their ranges overlap.
+
+## Size
+
+| | hemo | frp | bore | chisel |
+| --- | --- | --- | --- | --- |
+| Program, Linux x64 | **1.3 MB** | 39.4 MB, two files | 2.8 MB | 11.7 MB |
+| Memory of relay and client, 64 connections | **3.2 MB** | 55.5 MB | 4.2 MB | 47.3 MB |
+
+## Read this before you compare
+
+- **They do not all encrypt.** frp uses TLS and chisel uses SSH on the link. hemo and bore do not. With TLS turned off, frp downloads at 877 MB/s without network delay, and its other results barely change.
+- **They do not all do the same work.** hemo and frp read each HTTP request to pick a tunnel by name. bore and chisel pass bytes on and give each tunnel its own port.
+- **The machine is small.** The visitor, relay, client and web server shared the 2 virtual CPUs of a GitHub runner (AMD EPYC 9V45). The load generator and nginx compete with the tunnel for them, so a larger machine reaches higher numbers.
+- **Versions.** hemo 0.1.0, frp 0.73.0, bore 0.6.0, chisel 1.13.1 and oha 1.17.0, with their default settings apart from addresses and tokens.
+
+## Run it yourself
+
+[`bench/run.py`](https://github.com/KartikLabhshetwar/hemo/blob/main/bench/run.py) puts the visitor, the relay and your machine in separate Linux network namespaces, and runs the tunnels in alternating order. The `Benchmark` workflow runs it on GitHub. [CONTRIBUTING.md](https://github.com/KartikLabhshetwar/hemo/blob/main/CONTRIBUTING.md#run-the-benchmark) explains how to run it on your own machine.

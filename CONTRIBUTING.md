@@ -52,7 +52,7 @@ pnpm install
 pnpm dev
 ```
 
-`pnpm build` writes a static website to `site/out`. `site/package.blood` looks odd, but it keeps `blood` from reading `node_modules`.
+`pnpm build` writes a static website to `site/out`. Set `SITE_URL` to its public address, so that link previews work. `site/package.blood` looks odd, but it keeps `blood` from reading `node_modules`.
 
 ## Run the benchmark
 
@@ -62,7 +62,7 @@ pnpm dev
 sudo python3 bench/run.py --bin <directory>
 ```
 
-A full run takes about 20 minutes. Use a quiet machine.
+A full run takes about 20 minutes. Use a quiet machine, or start the `Benchmark` workflow on GitHub.
 
 ## Release
 
