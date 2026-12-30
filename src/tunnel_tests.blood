@@ -842,9 +842,21 @@ test "the client lets go of a service that answered and stopped reading" {
             w.outside.close(v)
             assert !wait_for(mut w, 3 * SECOND, { _ => false })?
         }
-        assert !wait_for(mut w, 70 * SECOND, { _ => false })?
-        assert w.agents[0].streams.len() == 0
+        assert wait_for(mut w, 600 * SECOND, { w => w.agents[0].streams.len() == 0 })?
         assert w.agents[0].pool == hemo.flow.GROWTH_POOL
+        assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 200 ")
+    }
+}
+
+test "a service that answered before the upload ended is not asked again on that connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.Clock.Test, Stranger } {
+        let w = timeless()?
+        defer w.close()
+        w.deaf_origin = true
+        let v = visit(mut w, w.relay.http_port(), "POST /early HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: 10\r\n\r\nfirst")?
+        assert settle(mut w, { w => heard(w, v).starts_with("HTTP/1.1 202 ") })?
+        say(mut w, v, "other")
+        assert settle(mut w, { w => w.agents[0].streams.len() == 0 })?
         assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 200 ")
     }
 }

@@ -798,7 +798,8 @@ fn forward_answer(mut a: Agent, i: u64, mut rx: std.bytes.Bytes) -> bool fails {
             a.legs[i].awaiting_head = false
             a.legs[i].status = h.status
             a.legs[i].answer = h.body
-            if !h.keep_alive { a.legs[i].keep_alive = false }
+            let heard_all = a.legs[i].asked is .Done && a.socks.backlog(i) == 0
+            if !h.keep_alive || !heard_all { a.legs[i].keep_alive = false }
             if h.status == 101 {
                 a.legs[i].raw = true
                 return true
