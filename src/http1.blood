@@ -178,6 +178,17 @@ fn minor_version(rx: [u8], at: u64, end: u64) -> u8 fails { BadMessage } {
     }
 }
 
+/// Whether a head that already parsed carries the field `name`.
+pub fn has_field(rx: [u8], end: u64, name: str) -> bool {
+    let at = std.bytes.find_byte(rx, 0, end, '\n') + 1
+    while at < end {
+        let colon = std.bytes.find_byte(rx, at, end, ':')
+        if colon < end && same(rx, Span { from: at, to: colon }, name) { return true }
+        at = std.bytes.find_byte(rx, at, end, '\n') + 1
+    }
+    false
+}
+
 const FIRST_CHUNK: ChunkStep = .Size { value: 0, digits: 0 }
 
 pub fn parse_request(rx: [u8], end: u64) -> RequestHead fails { BadMessage } {
@@ -372,6 +383,6 @@ pub fn push_reply(mut out: std.bytes.Bytes, status: u16, content_type: str, body
     out.push_u64(status.to_u64())
     out.push_str(" ${reason(status)}\r\nContent-Type: $content_type\r\nContent-Length: ")
     out.push_u64(body.len())
-    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n")
     out.push_bytes(body)
 }

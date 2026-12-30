@@ -85,7 +85,7 @@ fn agent_config(w: World, name: str) -> shunt.agent.Config needs { std.sys.Net }
     }
 }
 
-fn join(mut w: World, move config: shunt.agent.Config) -> u64 needs { std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+fn join(mut w: World, move config: shunt.agent.Config) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     w.agents.push(shunt.agent.Agent.open(move config)?)
     w.agents.len() - 1
 }
@@ -205,6 +205,14 @@ fn get(path: str, host: str) -> str { "GET $path HTTP/1.1\r\nHost: $host.tunnel.
 fn ask(mut w: World, path: str, host: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
     let v = visit(mut w, w.relay.http_port(), "GET $path HTTP/1.1\r\nHost: $host.tunnel.test\r\nConnection: close\r\n\r\n")?
     let _ = wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended || w.outside.slots[v].broken })?
+    let text = heard(w, v)
+    w.outside.close(v)
+    text
+}
+
+fn inspect(mut w: World, line: str, port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let v = visit(mut w, port, "$line HTTP/1.1\r\nHost: localhost:$port\r\nX-Shunt: 1\r\n\r\n")?
+    let _ = wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended })?
     let text = heard(w, v)
     w.outside.close(v)
     text
@@ -418,6 +426,30 @@ test "a body larger than the window keeps exact credit through partial writes" {
         assert wait_for(mut w, 600 * SECOND, { w => w.outside.slots[v].rx.len() >= want })?
         let got = w.outside.slots[v].rx.view_of()
         assert got[got.len() - body.len()..].eq(body)
+        assert live(w, 0)
+    }
+}
+
+test "the inspector lists a request with a body and replays it to the local service" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = build(CONTROL, 5 * MS)?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        config.inspect_port = 4040
+        let _ = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+        let v = visit(mut w, w.relay.http_port(), "POST /echo HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: 5\r\n\r\n")?
+        assert !wait_for(mut w, SECOND, { _ => false })?
+        say(mut w, v, "hello")
+        assert wait_for(mut w, 5 * SECOND, { w => heard(w, v).ends_with("hello") })?
+        assert inspect(mut w, "GET /api/requests/1", 4040)?.contains("\"replayable\":true")
+        assert inspect(mut w, "POST /api/replay/1", 4040)?.ends_with("{\"id\":2}")
+        assert !wait_for(mut w, SECOND, { _ => false })?
+        let first = inspect(mut w, "GET /api/requests/1", 4040)?
+        let again = inspect(mut w, "GET /api/requests/2", 4040)?
+        assert again.contains("\"status\":200") && again.contains("\"replayed\":true")
+        assert again[std.bytes.find(again, 0, again.len(), b"\"request\"")..] == first[std.bytes.find(first, 0, first.len(), b"\"request\"")..]
+        assert inspect(mut w, "POST /api/replay/9", 4040)?.starts_with("HTTP/1.1 409 ")
         assert live(w, 0)
     }
 }

@@ -1,0 +1,143 @@
+namespace shunt.inspect
+
+const PAGE: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shunt inspector</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --line: light-dark(#d9dce1, #33373e); --soft: light-dark(#5b626d, #9aa2ae); --pick: light-dark(#e6eefb, #22304a); --good: light-dark(#1b7a3d, #5fce86); --bad: light-dark(#b3261e, #ff8a80); --back: light-dark(#ffffff, #16181c); }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: grid; grid-template: auto 1fr / minmax(300px, 2fr) 3fr; font: 14px/1.45 system-ui, sans-serif; background: var(--back); }
+header { grid-column: 1 / -1; display: flex; gap: 12px; align-items: baseline; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 16px; margin: 0; }
+h2 { font-size: 13px; margin: 20px 0 6px; }
+header span, .soft { color: var(--soft); }
+ul { list-style: none; margin: 0; padding: 0; overflow: auto; border-right: 1px solid var(--line); }
+li button { all: unset; box-sizing: border-box; width: 100%; display: grid; grid-template-columns: 58px 1fr auto auto; gap: 10px; padding: 8px 16px; cursor: pointer; border-bottom: 1px solid var(--line); }
+li button:hover, li button[aria-current="true"] { background: var(--pick); }
+li button:focus-visible { outline: 2px solid; outline-offset: -2px; }
+.target { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.good { color: var(--good); } .bad { color: var(--bad); }
+main { overflow: auto; padding: 16px; }
+pre { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, monospace; }
+.empty { padding: 16px; }
+#replay { font: inherit; padding: 4px 14px; }
+@media (max-width: 700px) { body { grid-template: auto 40vh 1fr / 1fr; } ul { border-right: 0; border-bottom: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header><h1>shunt</h1><span id="where"></span></header>
+<ul id="list" aria-label="Recent requests"></ul>
+<main id="detail"><p class="soft">Pick a request to see what was sent and what came back.</p></main>
+<script>
+const list = document.getElementById("list"), detail = document.getElementById("detail"), where = document.getElementById("where");
+let picked = 0, drawn = "", shown = "";
+const make = (tag, text, kind) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (kind) e.className = kind; return e; };
+const verdict = r => r.outcome === "open" ? "open" : r.outcome === "cancelled" ? "cancelled" : String(r.status);
+const tone = r => r.outcome === "cancelled" || r.status >= 400 ? "bad" : r.outcome === "open" ? "soft" : "good";
+const bytesOf = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+
+function split(bytes) {
+  for (let i = 0; i + 3 < bytes.length; i++)
+    if (bytes[i] === 13 && bytes[i + 1] === 10 && bytes[i + 2] === 13 && bytes[i + 3] === 10)
+      return [new TextDecoder().decode(bytes.subarray(0, i)), bytes.subarray(i + 4)];
+  return [new TextDecoder().decode(bytes), new Uint8Array()];
+}
+
+function unchunk(bytes) {
+  const parts = [];
+  let at = 0;
+  while (at < bytes.length) {
+    const eol = bytes.indexOf(10, at);
+    if (eol < 0) break;
+    const size = parseInt(new TextDecoder().decode(bytes.subarray(at, eol)), 16);
+    if (!size) break;
+    parts.push(bytes.subarray(eol + 1, eol + 1 + size));
+    at = eol + 1 + size + 2;
+  }
+  return new Uint8Array(parts.flatMap(p => Array.from(p)));
+}
+
+async function readable(head, body) {
+  if (/^transfer-encoding:\s*chunked/im.test(head)) body = unchunk(body);
+  const coding = (/^content-encoding:\s*(gzip|deflate)\s*$/im.exec(head) || [])[1];
+  if (coding) {
+    const out = [], reader = new Blob([body]).stream().pipeThrough(new DecompressionStream(coding)).getReader();
+    try { for (;;) { const { done, value } = await reader.read(); if (done) break; out.push(value); } } catch {}
+    body = new Uint8Array(await new Blob(out).arrayBuffer());
+  }
+  let text;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(body, { stream: true }); } catch { return body.length + " bytes that are not text"; }
+  if (/^content-type:.*json/im.test(head)) try { return JSON.stringify(JSON.parse(text), null, 2); } catch {}
+  return text;
+}
+
+async function section(title, raw, cut) {
+  const [head, body] = split(bytesOf(raw));
+  const parts = [make("h2", title), make("pre", head || "nothing yet")];
+  if (body.length) parts.push(make("h2", title + " body"), make("pre", await readable(head, body)));
+  if (cut) parts.push(make("p", "Only the start of this message was kept.", "soft"));
+  return parts;
+}
+
+async function show(id) {
+  picked = id;
+  mark();
+  const answer = await fetch("/api/requests/" + id);
+  if (picked !== id) return;
+  if (!answer.ok) { detail.replaceChildren(make("p", "This request is no longer kept.", "soft")); return; }
+  const text = await answer.text(), d = JSON.parse(text);
+  const key = JSON.stringify([d.summary.id, d.summary.outcome, d.request.length, d.response.length]);
+  if (key === shown) return;
+  const s = d.summary, button = make("button", "Replay");
+  button.id = "replay";
+  button.disabled = !d.replayable;
+  if (!d.replayable) button.title = "Only complete requests that were kept whole can be replayed";
+  button.onclick = async () => {
+    const r = await fetch("/api/replay/" + id, { method: "POST", headers: { "X-Shunt": "1" } });
+    if (r.ok) { const next = (await r.json()).id; await refresh(); show(next); }
+  };
+  const line = make("p");
+  line.append(make("strong", s.method + " " + s.target), " ", make("span", verdict(s), tone(s)), " ", make("span", s.outcome === "answered" ? s.ms + " ms" : "", "soft"));
+  const parts = [line, button, ...await section("Request", d.request, d.request_cut), ...await section("Response", d.response, d.response_cut)];
+  if (picked !== id) return;
+  shown = key;
+  detail.replaceChildren(...parts);
+}
+
+function mark() {
+  for (const b of list.querySelectorAll("button")) b.setAttribute("aria-current", String(Number(b.dataset.id) === picked));
+}
+
+async function refresh() {
+  let data;
+  try { data = await (await fetch("/api/requests")).json(); } catch { where.textContent = "the shunt client is not running"; return; }
+  where.textContent = (data.address || "connecting") + " \u2192 localhost:" + data.local_port;
+  const key = JSON.stringify(data.requests.map(r => [r.id, r.outcome, r.status]));
+  if (key !== drawn) {
+    drawn = key;
+    const held = document.activeElement && document.activeElement.dataset.id;
+    list.replaceChildren(...data.requests.map(r => {
+      const item = make("li"), b = make("button");
+      b.dataset.id = r.id;
+      b.append(make("strong", r.method), make("span", r.target, "target"), make("span", r.replayed ? "replay" : "", "soft"), make("span", verdict(r), tone(r)));
+      b.onclick = () => show(r.id);
+      item.append(b);
+      return item;
+    }));
+    if (!data.requests.length) list.append(make("li", "No requests yet. Open the public URL to send one.", "empty soft"));
+    mark();
+    if (held) { const b = list.querySelector('[data-id="' + held + '"]'); if (b) b.focus(); }
+  }
+  if (picked) show(picked);
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
+"#

@@ -1,0 +1,190 @@
+namespace shunt.inspect
+
+pub const KEPT: u64 = 100
+pub const KEPT_BYTES: u64 = 98304
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Open
+    Answered
+    Cancelled
+}
+
+struct Exchange {
+    id: u64
+    method: str
+    target: str
+    status: u16
+    ms: u64
+    started_at: u64
+    outcome: Outcome
+    replayed: bool
+    whole: bool
+    request: std.bytes.Bytes
+    request_cut: bool
+    response: std.bytes.Bytes
+    response_cut: bool
+}
+
+/// The latest exchanges, each with a bounded copy of its raw bytes; id 0 means "not recorded".
+pub struct Log {
+    pub on: bool
+    pub last: u64
+    kept: Vec<Exchange>
+}
+
+@derive(std.Json)
+struct Summary {
+    id: u64
+    method: str
+    target: str
+    status: u16
+    ms: u64
+    ago_ms: u64
+    outcome: str
+    replayed: bool
+}
+
+@derive(std.Json)
+struct Listing {
+    address: str
+    local_port: u16
+    requests: Vec<Summary>
+}
+
+@derive(std.Json)
+struct Detail {
+    summary: Summary
+    replayable: bool
+    request: str
+    request_cut: bool
+    response: str
+    response_cut: bool
+}
+
+pub enum Reply {
+    Page { content_type: str, body: str }
+    Replay(u64)
+    Refuse { status: u16, why: str }
+}
+
+pub fn Log.new() -> Log { Log { on: false, last: 0, kept: [] } }
+
+pub fn Log.begin(mut l: Log, method: str, target: str, replayed: bool, now: u64) -> u64 {
+    if !l.on { return 0 }
+    l.last += 1
+    let x = Exchange {
+        id: l.last,
+        method: method.clone(),
+        target: target.clone(),
+        status: 0,
+        ms: 0,
+        started_at: now,
+        outcome: .Open,
+        replayed,
+        whole: false,
+        request: std.bytes.Bytes.new(),
+        request_cut: false,
+        response: std.bytes.Bytes.new(),
+        response_cut: false,
+    }
+    let at = (l.last - 1) % KEPT
+    if at == l.kept.len() { l.kept.push(move x) } else { l.kept[at] = move x }
+    l.last
+}
+
+fn slot(l: Log, id: u64) -> Option<u64> {
+    if id == 0 || id > l.last { return .None }
+    let at = (id - 1) % KEPT
+    if l.kept[at].id == id { .Some(at) } else { .None }
+}
+
+fn keep(mut into: std.bytes.Bytes, mut cut: bool, bytes: [u8]) {
+    let n = std.num.min(bytes.len(), KEPT_BYTES - into.len())
+    into.push_bytes(bytes[0..n])
+    if n < bytes.len() { cut = true }
+}
+
+pub fn Log.sent(mut l: Log, id: u64, bytes: [u8], whole: bool) {
+    let .Some(at) = slot(l, id) else { return }
+    keep(mut l.kept[at].request, mut l.kept[at].request_cut, bytes)
+    l.kept[at].whole = whole && !l.kept[at].request_cut
+}
+
+pub fn Log.got(mut l: Log, id: u64, bytes: [u8]) {
+    let .Some(at) = slot(l, id) else { return }
+    keep(mut l.kept[at].response, mut l.kept[at].response_cut, bytes)
+}
+
+pub fn Log.answered(mut l: Log, id: u64, status: u16, ms: u64) {
+    let .Some(at) = slot(l, id) else { return }
+    l.kept[at].status = status
+    l.kept[at].ms = ms
+    l.kept[at].outcome = .Answered
+}
+
+/// Marks an exchange that ended early; one already answered keeps its outcome.
+pub fn Log.cancelled(mut l: Log, id: u64) {
+    let .Some(at) = slot(l, id) else { return }
+    if l.kept[at].outcome == .Open { l.kept[at].outcome = .Cancelled }
+}
+
+pub fn Log.replayable(l: Log, id: u64) -> Option<std.bytes.Bytes> {
+    let .Some(at) = slot(l, id) else { return .None }
+    if l.kept[at].whole { .Some(l.kept[at].request.clone()) } else { .None }
+}
+
+fn summary(x: Exchange, now: u64) -> Summary {
+    Summary {
+        id: x.id,
+        method: x.method.clone(),
+        target: x.target.clone(),
+        status: x.status,
+        ms: x.ms,
+        ago_ms: (now - x.started_at) / 1_000_000,
+        outcome: match x.outcome {
+            .Open => "open"
+            .Answered => "answered"
+            .Cancelled => "cancelled"
+        },
+        replayed: x.replayed,
+    }
+}
+
+fn json(body: str) -> Reply { .Page { content_type: "application/json", body: body.clone() } }
+
+/// Only pages served from this address may ask, which stops DNS rebinding and other sites.
+fn is_local(host: str, port: u16) -> bool { host == "localhost:$port" || host == "127.0.0.1:$port" }
+
+pub fn Log.reply(l: Log, bytes: [u8], end: u64, port: u16, address: str, local_port: u16, now: u64) -> Reply {
+    let h = shunt.http1.parse_request(bytes, end) ?? return .Refuse { status: 400, why: "bad request" }
+    let method = std.bytes.to_str(bytes[h.method.from..h.method.to]) ?? ""
+    let target = std.bytes.to_str(bytes[h.target.from..h.target.to]) ?? ""
+    let host = std.bytes.to_str(bytes[h.host.from..h.host.to]) ?? ""
+    if !is_local(host, port) { return .Refuse { status: 403, why: "open the inspector as localhost:$port" } }
+    if method == "GET" && target == "/" { return .Page { content_type: "text/html; charset=utf-8", body: PAGE.clone() } }
+    if method == "GET" && target == "/api/requests" {
+        let requests: Vec<Summary> = []
+        for n in 0..l.kept.len() {
+            if slot(l, l.last - n) is .Some(at) { requests.push(summary(l.kept[at], now)) }
+        }
+        return json(std.json.encode(Listing { address: address.clone(), local_port, requests }))
+    }
+    if method == "GET" && target.starts_with("/api/requests/") {
+        let id = std.num.parse_u64(target["/api/requests/".len()..]) ?? 0
+        let .Some(at) = slot(l, id) else { return .Refuse { status: 404, why: "that request is no longer kept" } }
+        return json(std.json.encode(Detail {
+            summary: summary(l.kept[at], now),
+            replayable: l.kept[at].whole,
+            request: std.enc.base64_str(l.kept[at].request, .Standard),
+            request_cut: l.kept[at].request_cut,
+            response: std.enc.base64_str(l.kept[at].response, .Standard),
+            response_cut: l.kept[at].response_cut,
+        }))
+    }
+    if method == "POST" && target.starts_with("/api/replay/") {
+        if !shunt.http1.has_field(bytes, end, "x-shunt") { return .Refuse { status: 403, why: "send the header X-Shunt: 1 to replay" } }
+        return .Replay(std.num.parse_u64(target["/api/replay/".len()..]) ?? 0)
+    }
+    .Refuse { status: 404, why: "no such page" }
+}

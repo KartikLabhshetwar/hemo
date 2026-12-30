@@ -31,13 +31,25 @@ pub fn Flow.new(link: u64, stream: u32) -> Flow {
     }
 }
 
+/// A flow with no tunnel behind it, for requests this process makes on its own.
+pub fn Flow.quiet() -> Flow {
+    let f = Flow.new(0, 0)
+    f.window = 1 << 62
+    f.budget = 1 << 62
+    f
+}
+
+pub fn Flow.is_quiet(f: Flow) -> bool { f.stream == 0 }
+
 pub fn Flow.room(f: Flow, s: shunt.socks.Socks) -> u64 {
+    if f.is_quiet() { return f.window }
     let backlog = s.backlog(f.link)
     if backlog >= LINK_HIGH { 0 } else { std.num.min(f.window, LINK_HIGH - backlog) }
 }
 
 /// Sends `bytes` as DATA frames; the caller keeps within the peer's window.
 pub fn Flow.send(mut f: Flow, mut s: shunt.socks.Socks, bytes: [u8]) requires bytes.len <= f.window {
+    if f.is_quiet() { return }
     let at: u64 = 0
     while at < bytes.len() {
         let n = std.num.min(bytes.len() - at, shunt.wire.MAX_PAYLOAD)
@@ -51,14 +63,16 @@ pub fn Flow.send(mut f: Flow, mut s: shunt.socks.Socks, bytes: [u8]) requires by
 pub fn Flow.finish(mut f: Flow, mut s: shunt.socks.Socks) {
     if f.sent_end { return }
     f.sent_end = true
+    if f.is_quiet() { return }
     shunt.wire.push(mut s.slots[f.link].tx, .End(f.stream))
     s.touch(f.link)
 }
 
 pub fn Flow.reset(mut f: Flow, mut s: shunt.socks.Socks, code: shunt.wire.ResetCode) {
-    shunt.wire.push(mut s.slots[f.link].tx, .Reset { stream: f.stream, code })
     f.sent_end = true
     f.got_end = true
+    if f.is_quiet() { return }
+    shunt.wire.push(mut s.slots[f.link].tx, .Reset { stream: f.stream, code })
     s.touch(f.link)
 }
 
@@ -70,6 +84,7 @@ pub fn Flow.receive(mut f: Flow, n: u64) fails { shunt.wire.BadFrame } {
 
 /// Returns credit for `n` bytes that have left this process.
 pub fn Flow.consumed(mut f: Flow, mut s: shunt.socks.Socks, n: u64) {
+    if f.is_quiet() { return }
     f.owed += n
     if f.owed < shunt.wire.WINDOW / 2 || f.got_end { return }
     shunt.wire.push(mut s.slots[f.link].tx, .Window { stream: f.stream, credit: f.owed.to_u32() })

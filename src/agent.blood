@@ -9,6 +9,8 @@ const MAX_STREAMS: u64 = 1024
 const LEG_RX: u64 = 65536
 const LINK_RX: u64 = 262144
 const PUMPS_PER_TURN: u64 = 1024
+const INSPECT_PORTS: u16 = 10
+const BROWSER_LIMIT: u64 = 5 * SECOND
 const PENDING: u64 = std.u64.MAX
 
 pub struct Config {
@@ -19,6 +21,7 @@ pub struct Config {
     pub local_port: u16
     pub name: str = ""
     pub remote_port: u16 = 0
+    pub inspect_port: u16 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -37,6 +40,8 @@ enum Role {
     Link
     Leg
     Spare { until: u64 }
+    InspectDoor
+    Browser { until: u64 }
 }
 
 struct Leg {
@@ -55,6 +60,7 @@ struct Leg {
     started_at: u64
     line: str
     again: std.bytes.Bytes
+    shown: u64
 }
 
 pub struct Agent {
@@ -78,6 +84,8 @@ pub struct Agent {
     pinged_at: u64
     starved: bool
     next_tick: u64
+    log: shunt.inspect.Log
+    pub inspector: u16
     pub notices: Vec<str>
 }
 
@@ -98,6 +106,7 @@ fn blank_leg(now: u64) -> Leg {
         started_at: now,
         line: "",
         again: std.bytes.Bytes.new(),
+        shown: 0,
     }
 }
 
@@ -105,9 +114,9 @@ fn fresh_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoErr
     std.sys.Random.bytes(n) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
 }
 
-pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     let session = fresh_bytes(shunt.wire.SESSION_LEN)?
-    Agent {
+    let a = Agent {
         config,
         socks: shunt.socks.Socks.open()?,
         state: .Waiting(0),
@@ -128,8 +137,26 @@ pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Poll, std.sys.Ra
         pinged_at: 0,
         starved: false,
         next_tick: 0,
+        log: shunt.inspect.Log.new(),
+        inspector: 0,
         notices: [],
     }
+    if a.config.kind == .Http && a.config.inspect_port != 0 { open_inspector(mut a) }
+    a
+}
+
+/// Takes the first free port from the one asked for; the tunnel works without an inspector.
+fn open_inspector(mut a: Agent) needs { std.sys.Net, std.sys.Poll } {
+    for n in 0..INSPECT_PORTS {
+        let port = a.config.inspect_port.saturating_add(n)
+        let door = a.socks.listen(std.sys.SocketAddr.localhost(port)) ?? continue
+        set_role(mut a, door, .InspectDoor)
+        a.log.on = true
+        a.inspector = port
+        a.notices.push("inspect at http://localhost:$port")
+        return
+    }
+    a.notices.push("no free port for the inspector, going on without it")
 }
 
 pub fn Agent.close(mut a: Agent) needs { std.sys.Net, std.sys.Poll } { a.socks.shutdown() }
@@ -164,9 +191,49 @@ fn pump(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.s
         .Vacant => {}
         .Link => pump_link(mut a, now)?
         .Leg => pump_leg(mut a, i, now)
+        .InspectDoor => pump_inspect_door(mut a, i, now)
+        .Browser { .. } => pump_browser(mut a, i, now)
         .Spare { .. } => {
             a.socks.fill(i, 1)
             if a.socks.slots[i].ended || a.socks.slots[i].broken || a.socks.slots[i].rx.len() > 0 { drop_spare(mut a, i) }
+        }
+    }
+}
+
+fn pump_inspect_door(mut a: Agent, door: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    while a.socks.accept(door) is .Some(i) {
+        set_role(mut a, i, .Browser(now + BROWSER_LIMIT))
+        a.socks.touch(i)
+    }
+}
+
+fn pump_browser(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    a.socks.fill(i, shunt.http1.MAX_HEAD)
+    if !a.socks.slots[i].finishing {
+        let scanned: u64 = 0
+        let end = shunt.http1.head_end(a.socks.slots[i].rx, mut scanned) ?? {
+            drop_socket(mut a, i)
+            return
+        }
+        if end is .Some(e) { answer_browser(mut a, i, e, now) }
+    }
+    let _ = a.socks.flush(i)
+    if a.socks.slots[i].shut || a.socks.slots[i].ended || a.socks.slots[i].broken { drop_socket(mut a, i) }
+}
+
+fn answer_browser(mut a: Agent, i: u64, end: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    a.socks.slots[i].finishing = true
+    let reply = a.log.reply(a.socks.slots[i].rx, end, a.inspector, a.address, a.config.local_port, now)
+    match reply {
+        .Page { content_type, body } => shunt.http1.push_reply(mut a.socks.slots[i].tx, 200, content_type, body)
+        .Refuse { status, why } => shunt.http1.push_reply(mut a.socks.slots[i].tx, status, "text/plain; charset=utf-8", "shunt: $why\n")
+        .Replay(id) => {
+            let .Some(bytes) = a.log.replayable(id) else {
+                shunt.http1.push_reply(mut a.socks.slots[i].tx, 409, "text/plain; charset=utf-8", "shunt: that request was not kept whole\n")
+                return
+            }
+            start_leg(mut a, 0, bytes, now)
+            shunt.http1.push_reply(mut a.socks.slots[i].tx, 200, "application/json", "{\"id\":${a.log.last}}")
         }
     }
 }
@@ -232,6 +299,7 @@ fn stop(mut a: Agent, why: str) needs { std.sys.Net, std.sys.Poll } {
 }
 
 fn drop_socket(mut a: Agent, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if a.roles[i] == .Leg { a.log.cancelled(a.legs[i].shown) }
     a.roles[i] = .Vacant
     a.socks.close(i)
 }
@@ -416,6 +484,7 @@ fn deliver(mut a: Agent, stream: u32, bytes: [u8], now: u64) needs { std.sys.Net
     if !a.legs[i].raw {
         let used = a.legs[i].asked.take(bytes) ?? 0
         if used != bytes.len() { fail shunt.wire.BadFrame {} }
+        a.log.sent(a.legs[i].shown, bytes, a.legs[i].asked is .Done)
     }
     a.socks.slots[i].tx.push_bytes(bytes)
     a.socks.touch(i)
@@ -433,16 +502,16 @@ fn printable(bytes: [u8]) -> str {
     out.to_str() ?? ""
 }
 
-/// Attaches a local connection to `stream`; for HTTP `head` is the whole request head.
-fn start_leg(mut a: Agent, stream: u32, head: [u8], now: u64) needs { std.sys.Net, std.sys.Poll } {
+/// Attaches a local connection to `stream`, opening with `first`: a request head, or a whole request on the quiet stream 0.
+fn start_leg(mut a: Agent, stream: u32, first: [u8], now: u64) needs { std.sys.Net, std.sys.Poll } {
     let leg = blank_leg(now)
-    leg.flow = shunt.flow.Flow.new(a.link, stream)
+    leg.flow = if stream == 0 { shunt.flow.Flow.quiet() } else { shunt.flow.Flow.new(a.link, stream) }
     leg.raw = a.config.kind == .Tcp
     if !leg.raw {
         let parsed: Option<shunt.http1.RequestHead> = try {
             let scanned: u64 = 0
-            match shunt.http1.head_end(head, mut scanned)? {
-                .Some(end) if end == head.len() => .Some(shunt.http1.parse_request(head, end)?)
+            match shunt.http1.head_end(first, mut scanned)? {
+                .Some(end) if end == first.len() || stream == 0 => .Some(shunt.http1.parse_request(first, end)?)
                 _ => .None
             }
         } catch { shunt.http1.BadMessage { .. } => .None }
@@ -456,8 +525,13 @@ fn start_leg(mut a: Agent, stream: u32, head: [u8], now: u64) needs { std.sys.Ne
         leg.to_head = h.is_head
         leg.upgrading = h.upgrade
         leg.keep_alive = h.keep_alive
-        leg.line = "${printable(head[h.method.from..h.method.to])} ${printable(head[h.target.from..h.target.to])}"
-        leg.flow.budget -= head.len()
+        let _ = leg.asked.take(first[h.end..]) ?? 0
+        let method = printable(first[h.method.from..h.method.to])
+        let target = printable(first[h.target.from..h.target.to])
+        leg.line = "$method $target"
+        leg.flow.budget -= first.len()
+        leg.shown = a.log.begin(method, target, stream == 0, now)
+        a.log.sent(leg.shown, first, leg.asked is .Done && !h.upgrade)
         while !h.upgrade && (try a.spares.pop()).ok() is .Some(i) {
             a.socks.fill(i, 1)
             if a.socks.slots[i].ended || a.socks.slots[i].broken || a.socks.slots[i].rx.len() > 0 {
@@ -465,27 +539,27 @@ fn start_leg(mut a: Agent, stream: u32, head: [u8], now: u64) needs { std.sys.Ne
                 continue
             }
             leg.connected = true
-            let safe = head[0..h.method.to].eq(b"GET") || h.is_head
-            if safe && h.body is .Done { leg.again.push_bytes(head) }
-            seat(mut a, i, move leg, head)
+            let safe = first[0..h.method.to].eq(b"GET") || h.is_head
+            if safe && h.body is .Done { leg.again.push_bytes(first) }
+            seat(mut a, i, move leg, first)
             return
         }
     }
-    let first = connect_local(mut a, false)
-    if first is .None {
+    let local = connect_local(mut a, false)
+    if local is .None {
         leg.v6 = true
-        first = connect_local(mut a, true)
+        local = connect_local(mut a, true)
     }
-    let .Some(i) = first else {
+    let .Some(i) = local else {
         report_unreachable(mut a, mut leg, now)
         return
     }
-    seat(mut a, i, move leg, head)
+    seat(mut a, i, move leg, first)
 }
 
 fn seat(mut a: Agent, i: u64, move leg: Leg, pending: [u8]) {
     set_role(mut a, i, .Leg)
-    a.streams.insert(leg.flow.stream, i)
+    if !leg.flow.is_quiet() { a.streams.insert(leg.flow.stream, i) }
     a.legs[i] = move leg
     a.socks.slots[i].tx.push_bytes(pending)
     a.socks.touch(i)
@@ -503,6 +577,7 @@ fn answer_for(mut a: Agent, mut leg: Leg, status: u16, text: str, now: u64) {
     let page = std.bytes.Bytes.new()
     let body = "shunt: $text\n"
     shunt.http1.push_reply(mut page, status, "text/plain; charset=utf-8", body)
+    a.log.got(leg.shown, page)
     let split = page.len() - body.len()
     leg.flow.send(mut a.socks, page.view_of()[0..split])
     if !leg.to_head { leg.flow.send(mut a.socks, page.view_of()[split..]) }
@@ -512,7 +587,9 @@ fn answer_for(mut a: Agent, mut leg: Leg, status: u16, text: str, now: u64) {
 }
 
 fn log_request(mut a: Agent, leg: Leg, now: u64) {
-    a.notices.push("${leg.line} ${leg.status.to_u64()} ${(now - leg.started_at) / 1_000_000}ms")
+    let ms = (now - leg.started_at) / 1_000_000
+    a.notices.push("${leg.line} ${leg.status.to_u64()} ${ms}ms")
+    a.log.answered(leg.shown, leg.status, ms)
 }
 
 /// Moves a leg whose connection never worked to a new socket, keeping the unsent request.
@@ -549,7 +626,10 @@ fn fail_leg(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } 
     let leg = std.mem.replace(mut a.legs[i], blank_leg(now))
     if !leg.connected { report_unreachable(mut a, mut leg, now) } else if !leg.raw && leg.awaiting_head {
         answer_for(mut a, mut leg, 502, "localhost:${a.config.local_port} closed the connection without a valid response", now)
-    } else { leg.flow.reset(mut a.socks, .BadMessage) }
+    } else {
+        leg.flow.reset(mut a.socks, .BadMessage)
+        a.log.cancelled(leg.shown)
+    }
     let _ = a.streams.remove(leg.flow.stream)
     drop_socket(mut a, i)
 }
@@ -637,6 +717,7 @@ fn forward_answer(mut a: Agent, i: u64, mut rx: std.bytes.Bytes) -> bool fails {
             }
             let h = shunt.http1.parse_response(rx, end, a.legs[i].to_head, a.legs[i].upgrading)?
             a.legs[i].flow.send(mut a.socks, rx.view_of()[0..end])
+            a.log.got(a.legs[i].shown, rx.view_of()[0..end])
             rx.consume(end)
             a.legs[i].scanned = 0
             if h.status < 200 && h.status != 101 { continue }
@@ -656,6 +737,7 @@ fn forward_answer(mut a: Agent, i: u64, mut rx: std.bytes.Bytes) -> bool fails {
         }
         let used = a.legs[i].answer.take(rx.view_of()[0..std.num.min(room, rx.len())])?
         a.legs[i].flow.send(mut a.socks, rx.view_of()[0..used])
+        a.log.got(a.legs[i].shown, rx.view_of()[0..used])
         rx.consume(used)
     }
     true
@@ -663,7 +745,12 @@ fn forward_answer(mut a: Agent, i: u64, mut rx: std.bytes.Bytes) -> bool fails {
 
 fn tick(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     for i in 0..a.roles.len() {
-        if a.roles[i] is .Spare(until) && now >= until { drop_spare(mut a, i) }
+        match a.roles[i] {
+            .Spare(until) if now >= until => drop_spare(mut a, i)
+            .Browser(until) if now >= until => drop_socket(mut a, i)
+            .InspectDoor => a.socks.touch(i)
+            _ => {}
+        }
     }
     match a.state {
         .Live => {

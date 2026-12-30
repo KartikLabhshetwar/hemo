@@ -1,0 +1,64 @@
+namespace shunt.inspect
+
+const PORT: u16 = 4040
+
+fn ask(l: Log, text: str) -> Reply { l.reply(text, text.len(), PORT, "http://demo.tunnel.test", 3000, 5_000_000_000) }
+
+fn status(r: Reply) -> u16 {
+    match r {
+        .Page { .. } => 200
+        .Replay(_) => 202
+        .Refuse { status, .. } => status
+    }
+}
+
+fn body(r: Reply) -> str { if r is .Page { body, .. } { body.clone() } else { "" } }
+
+fn recorded(n: u64) -> Log {
+    let l = Log.new()
+    l.on = true
+    for i in 1..n + 1 {
+        let id = l.begin("GET", "/item$i", false, i)
+        l.sent(id, "GET /item$i HTTP/1.1\r\nHost: a\r\n\r\n", true)
+        l.got(id, "HTTP/1.1 200 OK\r\n\r\n")
+        l.answered(id, 200, 7)
+    }
+    l
+}
+
+test "only a page opened from this machine can read or replay" {
+    let l = recorded(3)
+    assert status(ask(l, "GET / HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")) == 200
+    assert status(ask(l, "GET /api/requests HTTP/1.1\r\nHost: 127.0.0.1:4040\r\n\r\n")) == 200
+    assert status(ask(l, "GET /api/requests HTTP/1.1\r\nHost: evil.example:4040\r\n\r\n")) == 403
+    assert status(ask(l, "GET /api/requests HTTP/1.1\r\nHost: demo.tunnel.test\r\n\r\n")) == 403
+    assert status(ask(l, "POST /api/replay/2 HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")) == 403
+    assert status(ask(l, "POST /api/replay/2 HTTP/1.1\r\nHost: localhost:4040\r\nX-Shunt: 1\r\n\r\n")) == 202
+    assert status(ask(l, "GET /api/replay/2 HTTP/1.1\r\nHost: localhost:4040\r\nX-Shunt: 1\r\n\r\n")) == 404
+    assert status(ask(l, "nonsense\r\n\r\n")) == 400
+}
+
+test "the log keeps the newest requests, newest first" {
+    let l = recorded(KEPT + 5)
+    let listing: Listing = std.json.decode(body(ask(l, "GET /api/requests HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")))?
+    assert listing.requests.len() == KEPT
+    assert listing.requests[0].target == "/item${KEPT + 5}"
+    assert listing.requests[KEPT - 1].target == "/item6"
+    assert status(ask(l, "GET /api/requests/5 HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")) == 404
+    assert status(ask(l, "GET /api/requests/0 HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")) == 404
+    assert status(ask(l, "GET /api/requests/106 HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")) == 404
+    assert status(ask(l, "GET /api/requests/6 HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")) == 200
+}
+
+test "a message larger than the limit is cut and cannot be replayed" {
+    let l = Log.new()
+    l.on = true
+    let id = l.begin("POST", "/", false, 0)
+    let filler: Vec<u8> = Vec.filled(KEPT_BYTES, 'a')
+    l.sent(id, filler, false)
+    l.sent(id, "b", true)
+    assert l.replayable(id) is .None
+    let d: Detail = std.json.decode(body(ask(l, "GET /api/requests/1 HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")))?
+    assert d.request_cut && !d.replayable
+    assert std.enc.base64_decode_vec(d.request, .Standard)?.len() == KEPT_BYTES
+}
