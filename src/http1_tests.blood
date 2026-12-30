@@ -1,4 +1,4 @@
-namespace shunt.http1
+namespace hemo.http1
 
 fn request(text: str) -> RequestHead fails { BadMessage } {
     let scanned: u64 = 0

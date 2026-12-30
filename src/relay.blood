@@ -1,4 +1,4 @@
-namespace shunt.relay
+namespace hemo.relay
 
 const SECOND: u64 = 1_000_000_000
 const NAME_HOLD: u64 = 120 * SECOND
@@ -47,7 +47,7 @@ struct Tunnel {
     phase: Phase
     nonce: Vec<u8>
     key: str
-    kind: shunt.wire.Kind
+    kind: hemo.wire.Kind
     door: Option<u64>
     streams: Map<u32, u64>
     next_stream: u32
@@ -58,12 +58,12 @@ struct Tunnel {
 }
 
 struct Visitor {
-    flow: shunt.flow.Flow
+    flow: hemo.flow.Flow
     live: bool
     raw: bool
     scanned: u64
-    asked: shunt.http1.Body
-    answer: shunt.http1.Body
+    asked: hemo.http1.Body
+    answer: hemo.http1.Body
     awaiting_head: bool
     to_head: bool
     upgrading: bool
@@ -80,7 +80,7 @@ struct Claim {
 
 pub struct Relay {
     config: Config
-    pub socks: shunt.socks.Socks
+    pub socks: hemo.socks.Socks
     roles: Vec<Role>
     tunnels: Vec<Tunnel>
     visitors: Vec<Visitor>
@@ -110,7 +110,7 @@ fn blank_tunnel(now: u64) -> Tunnel {
 
 fn blank_visitor(now: u64, raw: bool) -> Visitor {
     Visitor {
-        flow: shunt.flow.Flow.new(0, 0),
+        flow: hemo.flow.Flow.new(0, 0),
         live: false,
         raw,
         scanned: 0,
@@ -126,7 +126,7 @@ fn blank_visitor(now: u64, raw: bool) -> Visitor {
 }
 
 pub fn Relay.open(move config: Config) -> Relay needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
-    let socks = shunt.socks.Socks.open()?
+    let socks = hemo.socks.Socks.open()?
     let r = Relay {
         config,
         socks,
@@ -227,9 +227,9 @@ fn open_stream(mut r: Relay, i: u64, link: u64) {
     let stream = r.tunnels[link].next_stream
     r.tunnels[link].next_stream += 1
     r.tunnels[link].streams.insert(stream, i)
-    r.visitors[i].flow = shunt.flow.Flow.new(link, stream)
+    r.visitors[i].flow = hemo.flow.Flow.new(link, stream)
     r.visitors[i].live = true
-    shunt.wire.push(mut r.socks.slots[link].tx, .Open(stream))
+    hemo.wire.push(mut r.socks.slots[link].tx, .Open(stream))
     r.socks.touch(link)
 }
 
@@ -240,7 +240,7 @@ fn release_stream(mut r: Relay, i: u64) {
     let _ = r.tunnels[link].streams.remove(r.visitors[i].flow.stream)
 }
 
-fn abandon_stream(mut r: Relay, i: u64, code: shunt.wire.ResetCode) {
+fn abandon_stream(mut r: Relay, i: u64, code: hemo.wire.ResetCode) {
     if !r.visitors[i].live { return }
     if !(r.visitors[i].flow.sent_end && r.visitors[i].flow.got_end) { r.visitors[i].flow.reset(mut r.socks, code) }
     release_stream(mut r, i)
@@ -261,7 +261,7 @@ fn close_after_flush(mut r: Relay, i: u64, now: u64) {
 
 fn refuse(mut r: Relay, i: u64, status: u16, text: str, now: u64) {
     abandon_stream(mut r, i, .BadMessage)
-    shunt.http1.push_reply(mut r.socks.slots[i].tx, status, "text/plain; charset=utf-8", "shunt: $text\n")
+    hemo.http1.push_reply(mut r.socks.slots[i].tx, status, "text/plain; charset=utf-8", "hemo: $text\n")
     close_after_flush(mut r, i, now)
 }
 
@@ -301,9 +301,9 @@ fn pump_visitor(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Pol
 fn start_request(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let rx = std.mem.replace(mut r.socks.slots[i].rx, std.bytes.Bytes.new())
     let was_waiting = r.visitors[i].scanned == 0
-    let parsed: Result<Option<shunt.http1.RequestHead>, shunt.http1.BadMessage> = try {
-        match shunt.http1.head_end(rx, mut r.visitors[i].scanned)? {
-            .Some(end) => .Ok(.Some(shunt.http1.parse_request(rx, end)?))
+    let parsed: Result<Option<hemo.http1.RequestHead>, hemo.http1.BadMessage> = try {
+        match hemo.http1.head_end(rx, mut r.visitors[i].scanned)? {
+            .Some(end) => .Ok(.Some(hemo.http1.parse_request(rx, end)?))
             .None => .Ok(.None)
         }
     } catch { e => .Err(e) }
@@ -324,9 +324,9 @@ fn start_request(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Po
     }
 }
 
-fn route(mut r: Relay, i: u64, head: shunt.http1.RequestHead, rx: std.bytes.Bytes, now: u64) {
+fn route(mut r: Relay, i: u64, head: hemo.http1.RequestHead, rx: std.bytes.Bytes, now: u64) {
     let bytes = rx.view_of()
-    let .Some(label) = shunt.http1.label_of(bytes[head.host.from..head.host.to], r.config.domain) else {
+    let .Some(label) = hemo.http1.label_of(bytes[head.host.from..head.host.to], r.config.domain) else {
         refuse(mut r, i, 404, "this host is not a tunnel", now)
         return
     }
@@ -363,7 +363,7 @@ fn forward_request(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.
         }
         let rx = std.mem.replace(mut r.socks.slots[i].rx, std.bytes.Bytes.new())
         let n = std.num.min(room, rx.len())
-        let taken: Option<u64> = try { .Some(r.visitors[i].asked.take(rx.view_of()[0..n])?) } catch { shunt.http1.BadMessage { .. } => .None }
+        let taken: Option<u64> = try { .Some(r.visitors[i].asked.take(rx.view_of()[0..n])?) } catch { hemo.http1.BadMessage { .. } => .None }
         let .Some(used) = taken else {
             fail_exchange(mut r, i, 400, "the request body is malformed", now)
             return
@@ -410,7 +410,7 @@ fn pump_link(mut r: Relay, link: u64, now: u64) needs { std.sys.Net, std.sys.Pol
         return
     }
     if n > 0 && r.socks.slots[link].can_read { r.socks.touch(link) }
-    if r.tunnels[link].starved && r.socks.backlog(link) <= shunt.flow.LINK_LOW {
+    if r.tunnels[link].starved && r.socks.backlog(link) <= hemo.flow.LINK_LOW {
         r.tunnels[link].starved = false
         for v in r.tunnels[link].streams.values_view().to_vec() {
             if r.visitors[v].flow.blocked { r.socks.touch(v) }
@@ -424,53 +424,53 @@ fn read_frames(mut r: Relay, link: u64, rx: std.bytes.Bytes, now: u64) -> Option
     let at: u64 = 0
     try {
         if r.tunnels[link].phase == .Preface {
-            let .Some(version) = shunt.wire.read_preface(bytes)? else { return .Some(0) }
-            at = shunt.wire.PREFACE_LEN
+            let .Some(version) = hemo.wire.read_preface(bytes)? else { return .Some(0) }
+            at = hemo.wire.PREFACE_LEN
             greet(mut r, link, version)
         }
         while r.tunnels[link].phase != .Refused {
-            let .Some(h) = shunt.wire.read_header(bytes[at..])? else { break }
-            let from = at + shunt.wire.HEADER_LEN
+            let .Some(h) = hemo.wire.read_header(bytes[at..])? else { break }
+            let from = at + hemo.wire.HEADER_LEN
             if bytes.len() - from < h.len { break }
             let body = bytes[from..from + h.len]
             at = from + h.len
-            if h.tag == shunt.wire.T_DATA && r.tunnels[link].phase == .Live {
+            if h.tag == hemo.wire.T_DATA && r.tunnels[link].phase == .Live {
                 deliver(mut r, link, h.stream, body, now)?
             } else {
-                on_frame(mut r, link, shunt.wire.decode(h, body)?, now)?
+                on_frame(mut r, link, hemo.wire.decode(h, body)?, now)?
             }
             if !r.socks.is_open(link) { return .Some(at) }
         }
         if r.tunnels[link].phase == .Refused { .Some(bytes.len()) } else { .Some(at) }
-    } catch { shunt.wire.BadFrame {} => .None }
+    } catch { hemo.wire.BadFrame {} => .None }
 }
 
 fn greet(mut r: Relay, link: u64, version: u16) needs { std.sys.Random } {
-    if version != shunt.wire.VERSION {
-        reject(mut r, link, .Version, "this relay speaks protocol version ${shunt.wire.VERSION}")
+    if version != hemo.wire.VERSION {
+        reject(mut r, link, .Version, "this relay speaks protocol version ${hemo.wire.VERSION}")
         return
     }
-    let nonce = std.sys.Random.bytes(shunt.wire.NONCE_LEN) ?? {
+    let nonce = std.sys.Random.bytes(hemo.wire.NONCE_LEN) ?? {
         reject(mut r, link, .Full, "the relay has no randomness")
         return
     }
-    shunt.wire.push(mut r.socks.slots[link].tx, .Hello(nonce.clone()))
+    hemo.wire.push(mut r.socks.slots[link].tx, .Hello(nonce.clone()))
     r.tunnels[link].nonce = move nonce
     r.tunnels[link].phase = .Binding
 }
 
-fn reject(mut r: Relay, link: u64, reason: shunt.wire.Reason, message: str) {
-    shunt.wire.push(mut r.socks.slots[link].tx, .Reject { reason, message: message.clone() })
+fn reject(mut r: Relay, link: u64, reason: hemo.wire.Reason, message: str) {
+    hemo.wire.push(mut r.socks.slots[link].tx, .Reject { reason, message: message.clone() })
     r.tunnels[link].phase = .Refused
     r.socks.slots[link].finishing = true
     r.notices.push("refused a client: $message")
 }
 
-fn on_frame(mut r: Relay, link: u64, move frame: shunt.wire.Frame, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { shunt.wire.BadFrame } {
+fn on_frame(mut r: Relay, link: u64, move frame: hemo.wire.Frame, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { hemo.wire.BadFrame } {
     let phase = r.tunnels[link].phase
     match move frame {
         .Bind { nonce, session, proof, kind, port, name } if phase == .Binding => {
-            let claim = shunt.auth.Claim {
+            let claim = hemo.auth.Claim {
                 server_nonce: std.mem.take(mut r.tunnels[link].nonce),
                 client_nonce: nonce,
                 session,
@@ -478,7 +478,7 @@ fn on_frame(mut r: Relay, link: u64, move frame: shunt.wire.Frame, now: u64) nee
                 port,
                 name,
             }
-            if !shunt.auth.verify(r.config.token, claim, proof) {
+            if !hemo.auth.verify(r.config.token, claim, proof) {
                 reject(mut r, link, .Auth, "the token is wrong")
                 return
             }
@@ -501,15 +501,15 @@ fn on_frame(mut r: Relay, link: u64, move frame: shunt.wire.Frame, now: u64) nee
                 r.socks.touch(v)
             }
         }
-        .Ping(token) if phase == .Live => shunt.wire.push(mut r.socks.slots[link].tx, .Pong(token))
+        .Ping(token) if phase == .Live => hemo.wire.push(mut r.socks.slots[link].tx, .Pong(token))
         .Pong(_) if phase == .Live => {}
-        _ => fail shunt.wire.BadFrame {}
+        _ => fail hemo.wire.BadFrame {}
     }
 }
 
 /// The visitor on `stream`, `None` when it already left, or a refusal for a stream never opened.
-fn visitor_of(r: Relay, link: u64, stream: u32) -> Option<u64> fails { shunt.wire.BadFrame } {
-    if stream >= r.tunnels[link].next_stream { fail shunt.wire.BadFrame {} }
+fn visitor_of(r: Relay, link: u64, stream: u32) -> Option<u64> fails { hemo.wire.BadFrame } {
+    if stream >= r.tunnels[link].next_stream { fail hemo.wire.BadFrame {} }
     r.tunnels[link].streams.lookup(stream)
 }
 
@@ -532,7 +532,7 @@ fn random_u16() -> u16 needs { std.sys.Random } {
     std.bytes.load_u16_be(raw, 0)
 }
 
-fn bind(mut r: Relay, link: u64, c: shunt.auth.Claim, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+fn bind(mut r: Relay, link: u64, c: hemo.auth.Claim, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if r.live_tunnels >= r.config.max_tunnels {
         reject(mut r, link, .Full, "the relay has no room for another tunnel")
         return
@@ -543,7 +543,7 @@ fn bind(mut r: Relay, link: u64, c: shunt.auth.Claim, now: u64) needs { std.sys.
         .Http => {
             let label = c.name.clone()
             if label.len() == 0 { label = random_label() ?? "" }
-            if !shunt.http1.valid_label(label) {
+            if !hemo.http1.valid_label(label) {
                 reject(mut r, link, .NameInvalid, "a subdomain is 1 to 63 lowercase letters, digits or hyphens")
                 return
             }
@@ -566,14 +566,14 @@ fn bind(mut r: Relay, link: u64, c: shunt.auth.Claim, now: u64) needs { std.sys.
             address = "tcp://${r.config.domain}:$port"
         }
     }
-    let proof = shunt.auth.prove_relay(r.config.token, c.server_nonce, c.client_nonce, address)
+    let proof = hemo.auth.prove_relay(r.config.token, c.server_nonce, c.client_nonce, address)
     r.claims.insert(key.clone(), Claim { link: .Some(link), session: c.session.clone(), until: 0 })
     r.tunnels[link].key = move key
     r.tunnels[link].kind = c.kind
     r.tunnels[link].phase = .Live
     r.live_tunnels += 1
     r.notices.push("opened $address")
-    shunt.wire.push(mut r.socks.slots[link].tx, .Ready { proof, address })
+    hemo.wire.push(mut r.socks.slots[link].tx, .Ready { proof, address })
 }
 
 fn evict(mut r: Relay, key: str, now: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -584,7 +584,7 @@ fn evict(mut r: Relay, key: str, now: u64) needs { std.sys.Net, std.sys.Poll } {
     if old is .Some(l) { close_link(mut r, l, now) }
 }
 
-fn open_tcp_door(mut r: Relay, link: u64, c: shunt.auth.Claim, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+fn open_tcp_door(mut r: Relay, link: u64, c: hemo.auth.Claim, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let first = r.config.tcp_first.to_u64()
     let span = r.config.tcp_last.to_u64() + 1 - first
     let start: u64 = random_u16().to_u64()
@@ -632,7 +632,7 @@ fn close_link(mut r: Relay, link: u64, now: u64) needs { std.sys.Net, std.sys.Po
     r.socks.close(link)
 }
 
-fn deliver(mut r: Relay, link: u64, stream: u32, bytes: [u8], now: u64) needs { std.sys.Net, std.sys.Poll } fails { shunt.wire.BadFrame } {
+fn deliver(mut r: Relay, link: u64, stream: u32, bytes: [u8], now: u64) needs { std.sys.Net, std.sys.Poll } fails { hemo.wire.BadFrame } {
     let .Some(v) = visitor_of(r, link, stream)? else { return }
     r.visitors[v].flow.receive(bytes.len())?
     if !r.visitors[v].raw && !accept_answer(mut r, v, bytes) {
@@ -652,9 +652,9 @@ fn accept_answer(mut r: Relay, v: u64, bytes: [u8]) -> bool {
     }
     try {
         let scanned: u64 = 0
-        let .Some(end) = shunt.http1.head_end(bytes, mut scanned)? else { return false }
+        let .Some(end) = hemo.http1.head_end(bytes, mut scanned)? else { return false }
         if end != bytes.len() { return false }
-        let head = shunt.http1.parse_response(bytes, end, r.visitors[v].to_head, r.visitors[v].upgrading)?
+        let head = hemo.http1.parse_response(bytes, end, r.visitors[v].to_head, r.visitors[v].upgrading)?
         if head.status < 200 && head.status != 101 { return true }
         r.visitors[v].awaiting_head = false
         r.visitors[v].answer = head.body
@@ -665,11 +665,11 @@ fn accept_answer(mut r: Relay, v: u64, bytes: [u8]) -> bool {
         }
         r.visitors[v].upgrading = false
         true
-    } catch { shunt.http1.BadMessage { .. } => false }
+    } catch { hemo.http1.BadMessage { .. } => false }
 }
 
-fn on_end(mut r: Relay, v: u64, now: u64) needs { std.sys.Net, std.sys.Poll } fails { shunt.wire.BadFrame } {
-    if r.visitors[v].flow.got_end { fail shunt.wire.BadFrame {} }
+fn on_end(mut r: Relay, v: u64, now: u64) needs { std.sys.Net, std.sys.Poll } fails { hemo.wire.BadFrame } {
+    if r.visitors[v].flow.got_end { fail hemo.wire.BadFrame {} }
     r.visitors[v].flow.got_end = true
     if r.visitors[v].raw {
         r.socks.slots[v].finishing = true
@@ -705,8 +705,8 @@ fn tick(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Poll } {
 
 fn tick_link(mut r: Relay, link: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let alive = if r.tunnels[link].phase == .Live {
-        shunt.flow.heartbeat(mut r.socks, link, now, r.tunnels[link].heard_at, mut r.tunnels[link].pinged_at)
-    } else { now - r.tunnels[link].since < shunt.flow.HANDSHAKE_LIMIT }
+        hemo.flow.heartbeat(mut r.socks, link, now, r.tunnels[link].heard_at, mut r.tunnels[link].pinged_at)
+    } else { now - r.tunnels[link].since < hemo.flow.HANDSHAKE_LIMIT }
     if !alive { close_link(mut r, link, now) }
 }
 

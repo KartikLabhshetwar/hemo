@@ -1,4 +1,4 @@
-namespace shunt.inspect
+namespace hemo.inspect
 
 pub const KEPT: u64 = 100
 pub const KEPT_BYTES: u64 = 98304
@@ -157,7 +157,7 @@ fn json(body: str) -> Reply { .Page { content_type: "application/json", body: bo
 fn is_local(host: str, port: u16) -> bool { host == "localhost:$port" || host == "127.0.0.1:$port" }
 
 pub fn Log.reply(l: Log, bytes: [u8], end: u64, port: u16, address: str, local_port: u16, now: u64) -> Reply {
-    let h = shunt.http1.parse_request(bytes, end) ?? return .Refuse { status: 400, why: "bad request" }
+    let h = hemo.http1.parse_request(bytes, end) ?? return .Refuse { status: 400, why: "bad request" }
     let method = std.bytes.to_str(bytes[h.method.from..h.method.to]) ?? ""
     let target = std.bytes.to_str(bytes[h.target.from..h.target.to]) ?? ""
     let host = std.bytes.to_str(bytes[h.host.from..h.host.to]) ?? ""
@@ -183,7 +183,7 @@ pub fn Log.reply(l: Log, bytes: [u8], end: u64, port: u16, address: str, local_p
         }))
     }
     if method == "POST" && target.starts_with("/api/replay/") {
-        if !shunt.http1.has_field(bytes, end, "x-shunt") { return .Refuse { status: 403, why: "send the header X-Shunt: 1 to replay" } }
+        if !hemo.http1.has_field(bytes, end, "x-hemo") { return .Refuse { status: 403, why: "send the header X-Hemo: 1 to replay" } }
         return .Replay(std.num.parse_u64(target["/api/replay/".len()..]) ?? 0)
     }
     .Refuse { status: 404, why: "no such page" }

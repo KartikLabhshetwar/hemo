@@ -1,12 +1,12 @@
-# The shunt protocol, version 1
+# The hemo protocol, version 1
 
-This page describes what a shunt client and a shunt relay send each other over one TCP connection. [`src/wire.blood`](../src/wire.blood) encodes and decodes it.
+This page describes what a hemo client and a hemo relay send each other over one TCP connection. [`src/wire.blood`](../src/wire.blood) encodes and decodes it.
 
 All integers are big-endian.
 
 ## Preface
 
-The client opens the connection and sends 8 bytes: the ASCII text `SHUNT`, a line feed, and the protocol version as a `u16`. The version is 1. The relay answers any other version with `Reject` and closes the connection.
+The client opens the connection and sends 8 bytes: the ASCII text `HEMO`, a carriage return, a line feed, and the protocol version as a `u16`. The version is 1. The relay answers any other version with `Reject` and closes the connection.
 
 ## Frame header
 
@@ -47,9 +47,9 @@ Names, addresses, and messages are printable ASCII.
 
 1. The client sends the preface.
 2. The relay sends `Hello` with a fresh random nonce.
-3. The client sends `Bind`. Its proof is HMAC-SHA256, keyed with the shared token, over this text: `shunt/1 client`, a zero byte, the relay nonce, the client nonce, the session, the kind, the port, the length of the name as a `u8`, and the name.
+3. The client sends `Bind`. Its proof is HMAC-SHA256, keyed with the shared token, over this text: `hemo/1 client`, a zero byte, the relay nonce, the client nonce, the session, the kind, the port, the length of the name as a `u8`, and the name.
 4. The relay checks the proof and the claim. It answers with `Ready` or `Reject`.
-5. The client checks the proof in `Ready`, which is HMAC-SHA256 over `shunt/1 relay`, a zero byte, both nonces, and the address. If the proof is wrong, the client stops.
+5. The client checks the proof in `Ready`, which is HMAC-SHA256 over `hemo/1 relay`, a zero byte, both nonces, and the address. If the proof is wrong, the client stops.
 
 The token never crosses the network. A recorded handshake is useless later because the relay nonce changes each time. The relay drops a connection that has not finished the handshake after 10 seconds.
 

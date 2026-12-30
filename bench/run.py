@@ -3,10 +3,10 @@ import json, os, re, statistics, subprocess, sys, tempfile, time
 ROUNDS = 5
 ORIGIN, PUBLIC, CONTROL = 38000, 38080, 38035
 HERE = os.path.dirname(os.path.abspath(__file__))
-SHUNT = os.path.join(HERE, "..", "shunt")
+HEMO = os.path.join(HERE, "..", "hemo")
 HOST = "Host: demo.tunnel.test"
 SIDES = {"direct": ORIGIN, "tunnel": PUBLIC}
-ENV = {**os.environ, "SHUNT_TOKEN": "benchmark-token-0123"}
+ENV = {**os.environ, "HEMO_TOKEN": "benchmark-token-0123"}
 
 
 def start(*command, env=ENV):
@@ -44,15 +44,15 @@ def big(port):
 def main():
     running = {
         "origin": start("node", os.path.join(HERE, "origin.js"), str(ORIGIN)),
-        "relay": start(SHUNT, "server", "--domain", "tunnel.test", "--http", f"127.0.0.1:{PUBLIC}", "--control", f"127.0.0.1:{CONTROL}"),
+        "relay": start(HEMO, "server", "--domain", "tunnel.test", "--http", f"127.0.0.1:{PUBLIC}", "--control", f"127.0.0.1:{CONTROL}"),
     }
     time.sleep(0.5)
-    running["client"] = start(SHUNT, "http", str(ORIGIN), "--server", f"127.0.0.1:{CONTROL}", "--subdomain", "demo")
+    running["client"] = start(HEMO, "http", str(ORIGIN), "--server", f"127.0.0.1:{CONTROL}", "--subdomain", "demo")
     time.sleep(0.7)
     try:
         for port in SIDES.values():
             small(port, 64, 20000)
-        print("load average", os.getloadavg(), "binary bytes", os.path.getsize(SHUNT))
+        print("load average", os.getloadavg(), "binary bytes", os.path.getsize(HEMO))
         for name, job in [
             ("1 connection", lambda port: small(port, 1, 12000)),
             ("64 connections", lambda port: small(port, 64, 60000)),

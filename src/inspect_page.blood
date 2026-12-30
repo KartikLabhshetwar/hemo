@@ -1,11 +1,11 @@
-namespace shunt.inspect
+namespace hemo.inspect
 
 const PAGE: str = r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>shunt inspector</title>
+<title>hemo inspector</title>
 <link rel="icon" href="data:,">
 <style>
 :root { color-scheme: light dark; --line: light-dark(#d9dce1, #33373e); --soft: light-dark(#5b626d, #9aa2ae); --pick: light-dark(#e6eefb, #22304a); --good: light-dark(#1b7a3d, #5fce86); --bad: light-dark(#b3261e, #ff8a80); --back: light-dark(#ffffff, #16181c); }
@@ -29,7 +29,7 @@ pre { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 6p
 </style>
 </head>
 <body>
-<header><h1>shunt</h1><span id="where"></span></header>
+<header><h1>hemo</h1><span id="where"></span></header>
 <ul id="list" aria-label="Recent requests"></ul>
 <main id="detail"><p class="soft">Pick a request to see what was sent and what came back.</p></main>
 <script>
@@ -97,7 +97,7 @@ async function show(id) {
   button.disabled = !d.replayable;
   if (!d.replayable) button.title = "Only complete requests that were kept whole can be replayed";
   button.onclick = async () => {
-    const r = await fetch("/api/replay/" + id, { method: "POST", headers: { "X-Shunt": "1" } });
+    const r = await fetch("/api/replay/" + id, { method: "POST", headers: { "X-Hemo": "1" } });
     if (r.ok) { const next = (await r.json()).id; await refresh(); show(next); }
   };
   const line = make("p");
@@ -114,7 +114,7 @@ function mark() {
 
 async function refresh() {
   let data;
-  try { data = await (await fetch("/api/requests")).json(); } catch { where.textContent = "the shunt client is not running"; return; }
+  try { data = await (await fetch("/api/requests")).json(); } catch { where.textContent = "the hemo client is not running"; return; }
   where.textContent = (data.address || "connecting") + " \u2192 localhost:" + data.local_port;
   const key = JSON.stringify(data.requests.map(r => [r.id, r.outcome, r.status]));
   if (key !== drawn) {

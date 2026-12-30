@@ -1,4 +1,4 @@
-namespace shunt.auth
+namespace hemo.auth
 
 fn claim() -> Claim {
     Claim {

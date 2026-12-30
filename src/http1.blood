@@ -1,4 +1,4 @@
-namespace shunt.http1
+namespace hemo.http1
 
 pub const MAX_HEAD: u64 = 32768
 pub const MAX_FIELDS: u64 = 128

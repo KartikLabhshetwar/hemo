@@ -1,4 +1,4 @@
-namespace shunt.socks
+namespace hemo.socks
 
 const READ_CHUNK: u64 = 65536
 const COMPACT_AT: u64 = 262144

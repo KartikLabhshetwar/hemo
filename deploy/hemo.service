@@ -1,11 +1,11 @@
 [Unit]
-Description=shunt relay
+Description=hemo relay
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-EnvironmentFile=/etc/shunt.env
-ExecStart=/usr/local/bin/shunt server --https
+EnvironmentFile=/etc/hemo.env
+ExecStart=/usr/local/bin/hemo server --https
 Restart=always
 RestartSec=1
 DynamicUser=yes

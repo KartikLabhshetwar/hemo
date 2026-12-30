@@ -1,4 +1,4 @@
-namespace shunt.wire
+namespace hemo.wire
 
 fn draw_bytes(mut t: std.Tape, n: u64) -> Vec<u8> {
     let out: Vec<u8> = []

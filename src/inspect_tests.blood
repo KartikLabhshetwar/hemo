@@ -1,4 +1,4 @@
-namespace shunt.inspect
+namespace hemo.inspect
 
 const PORT: u16 = 4040
 
@@ -33,8 +33,8 @@ test "only a page opened from this machine can read or replay" {
     assert status(ask(l, "GET /api/requests HTTP/1.1\r\nHost: evil.example:4040\r\n\r\n")) == 403
     assert status(ask(l, "GET /api/requests HTTP/1.1\r\nHost: demo.tunnel.test\r\n\r\n")) == 403
     assert status(ask(l, "POST /api/replay/2 HTTP/1.1\r\nHost: localhost:4040\r\n\r\n")) == 403
-    assert status(ask(l, "POST /api/replay/2 HTTP/1.1\r\nHost: localhost:4040\r\nX-Shunt: 1\r\n\r\n")) == 202
-    assert status(ask(l, "GET /api/replay/2 HTTP/1.1\r\nHost: localhost:4040\r\nX-Shunt: 1\r\n\r\n")) == 404
+    assert status(ask(l, "POST /api/replay/2 HTTP/1.1\r\nHost: localhost:4040\r\nX-Hemo: 1\r\n\r\n")) == 202
+    assert status(ask(l, "GET /api/replay/2 HTTP/1.1\r\nHost: localhost:4040\r\nX-Hemo: 1\r\n\r\n")) == 404
     assert status(ask(l, "nonsense\r\n\r\n")) == 400
 }
 

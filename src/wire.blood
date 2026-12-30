@@ -1,6 +1,6 @@
-namespace shunt.wire
+namespace hemo.wire
 
-pub const MAGIC: [u8; 6] = b"SHUNT\n"
+pub const MAGIC: [u8; 6] = b"HEMO\r\n"
 pub const VERSION: u16 = 1
 pub const PREFACE_LEN: u64 = 8
 pub const HEADER_LEN: u64 = 8

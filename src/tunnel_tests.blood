@@ -1,4 +1,4 @@
-namespace shunt.tunnel
+namespace hemo.tunnel
 
 const MS: u64 = 1_000_000
 const SECOND: u64 = 1000 * MS
@@ -8,7 +8,7 @@ const CONTROL: u16 = 7835
 struct Peer {
     open: bool
     greeted: bool
-    asked: shunt.http1.Body
+    asked: hemo.http1.Body
     mode: Mode
     text: std.bytes.Bytes
 }
@@ -23,22 +23,22 @@ enum Mode {
 
 /// A relay, its clients, a local service and visitors, all driven by one thread.
 struct World {
-    relay: shunt.relay.Relay
+    relay: hemo.relay.Relay
     relay_up: bool
-    agents: Vec<shunt.agent.Agent>
-    origin: shunt.socks.Socks
+    agents: Vec<hemo.agent.Agent>
+    origin: hemo.socks.Socks
     origin_door: u64
     origin_port: u16
     raw_origin: bool
     peers: Vec<Peer>
-    outside: shunt.socks.Socks
+    outside: hemo.socks.Socks
     step: u64
 }
 
 fn blank_peer() -> Peer { Peer { open: false, greeted: false, asked: .Done, mode: .Idle, text: std.bytes.Bytes.new() } }
 
-fn relay_config(control: u16) -> shunt.relay.Config {
-    shunt.relay.Config {
+fn relay_config(control: u16) -> hemo.relay.Config {
+    hemo.relay.Config {
         domain: "tunnel.test",
         token: TOKEN,
         http_addr: std.sys.SocketAddr.localhost(0),
@@ -50,8 +50,8 @@ fn relay_config(control: u16) -> shunt.relay.Config {
 }
 
 fn build(control: u16, step: u64) -> World needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
-    let relay = shunt.relay.Relay.open(relay_config(control))?
-    let origin = shunt.socks.Socks.open()?
+    let relay = hemo.relay.Relay.open(relay_config(control))?
+    let origin = hemo.socks.Socks.open()?
     let origin_door = origin.listen(std.sys.SocketAddr.localhost(0))?
     let origin_port = origin.port(origin_door)
     World {
@@ -63,7 +63,7 @@ fn build(control: u16, step: u64) -> World needs { std.sys.Net, std.sys.Poll, st
         origin_port,
         raw_origin: false,
         peers: [],
-        outside: shunt.socks.Socks.open()?,
+        outside: hemo.socks.Socks.open()?,
         step,
     }
 }
@@ -75,8 +75,8 @@ fn World.close(mut w: World) needs { std.sys.Net, std.sys.Poll } {
     w.outside.shutdown()
 }
 
-fn agent_config(w: World, name: str) -> shunt.agent.Config needs { std.sys.Net } {
-    shunt.agent.Config {
+fn agent_config(w: World, name: str) -> hemo.agent.Config needs { std.sys.Net } {
+    hemo.agent.Config {
         relay_host: "127.0.0.1",
         relay_port: w.relay.control_port(),
         token: TOKEN,
@@ -85,8 +85,8 @@ fn agent_config(w: World, name: str) -> shunt.agent.Config needs { std.sys.Net }
     }
 }
 
-fn join(mut w: World, move config: shunt.agent.Config) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
-    w.agents.push(shunt.agent.Agent.open(move config)?)
+fn join(mut w: World, move config: hemo.agent.Config) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    w.agents.push(hemo.agent.Agent.open(move config)?)
     w.agents.len() - 1
 }
 
@@ -138,11 +138,11 @@ fn answer(mut w: World, i: u64) {
     let rx = std.mem.replace(mut w.origin.slots[i].rx, std.bytes.Bytes.new())
     if w.peers[i].mode == .Idle {
         let scanned: u64 = 0
-        let end = (shunt.http1.head_end(rx, mut scanned) ?? .None) ?? {
+        let end = (hemo.http1.head_end(rx, mut scanned) ?? .None) ?? {
             w.origin.slots[i].rx = move rx
             return
         }
-        let head = shunt.http1.parse_request(rx, end) ?? return
+        let head = hemo.http1.parse_request(rx, end) ?? return
         let bytes = rx.view_of()
         let path = std.bytes.to_str(bytes[head.target.from..head.target.to]) ?? ""
         let host = std.bytes.to_str(bytes[head.host.from..head.host.to]) ?? ""
@@ -211,7 +211,7 @@ fn ask(mut w: World, path: str, host: str) -> str needs { std.sys.Net, std.sys.P
 }
 
 fn inspect(mut w: World, line: str, port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
-    let v = visit(mut w, port, "$line HTTP/1.1\r\nHost: localhost:$port\r\nX-Shunt: 1\r\n\r\n")?
+    let v = visit(mut w, port, "$line HTTP/1.1\r\nHost: localhost:$port\r\nX-Hemo: 1\r\n\r\n")?
     let _ = wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended })?
     let text = heard(w, v)
     w.outside.close(v)
@@ -333,7 +333,7 @@ test "the client backs off while the relay is away and comes back under the same
         assert !wait_for(mut w, 120 * SECOND, { w => live(w, 0) })?
         let tries = w.agents[0].notices.len()
         assert tries >= 6 && tries <= 12
-        w.relay = shunt.relay.Relay.open(relay_config(CONTROL))?
+        w.relay = hemo.relay.Relay.open(relay_config(CONTROL))?
         w.relay_up = true
         assert wait_for(mut w, 31 * SECOND, { w => live(w, 0) })?
         let label = first["http://".len()..first.len() - ":00000".len()]

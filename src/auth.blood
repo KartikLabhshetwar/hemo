@@ -1,4 +1,4 @@
-namespace shunt.auth
+namespace hemo.auth
 
 pub const MIN_TOKEN: u64 = 16
 
@@ -6,7 +6,7 @@ pub struct Claim {
     pub server_nonce: Vec<u8>
     pub client_nonce: Vec<u8>
     pub session: Vec<u8>
-    pub kind: shunt.wire.Kind
+    pub kind: hemo.wire.Kind
     pub port: u16
     pub name: str
 }
@@ -21,7 +21,7 @@ fn transcript(label: str, server_nonce: [u8], client_nonce: [u8]) -> std.bytes.B
 }
 
 fn claim_transcript(c: Claim) -> std.bytes.Bytes {
-    let t = transcript("shunt/1 client", c.server_nonce, c.client_nonce)
+    let t = transcript("hemo/1 client", c.server_nonce, c.client_nonce)
     t.push_bytes(c.session)
     t.push_byte(if c.kind == .Tcp { 1 } else { 0 })
     t.push_u16_be(c.port)
@@ -31,7 +31,7 @@ fn claim_transcript(c: Claim) -> std.bytes.Bytes {
 }
 
 fn relay_transcript(server_nonce: [u8], client_nonce: [u8], address: str) -> std.bytes.Bytes {
-    let t = transcript("shunt/1 relay", server_nonce, client_nonce)
+    let t = transcript("hemo/1 relay", server_nonce, client_nonce)
     t.push_str(address)
     t
 }

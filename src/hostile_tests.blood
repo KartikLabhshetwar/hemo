@@ -1,4 +1,4 @@
-namespace shunt.tunnel
+namespace hemo.tunnel
 
 const OPENERS: [str; 4] = [
     "GET / HTTP/1.1\r\nHost: demo.tunnel.test\r\n\r\n",
@@ -27,27 +27,27 @@ fn hostile_frame(mut t: std.Tape, mut out: std.bytes.Bytes) {
     match t.pick(8) {
         0 | 1 | 2 => {
             let text = draw_answer(mut t)
-            shunt.wire.push_data(mut out, stream, text)
+            hemo.wire.push_data(mut out, stream, text)
         }
-        3 => shunt.wire.push(mut out, .End(stream))
-        4 => shunt.wire.push(mut out, .Reset { stream, code: .Cancelled })
-        5 => shunt.wire.push(mut out, .Window { stream, credit: if t.pick(4) == 0 { 300_000 } else { (1 + t.pick(40)).to_u32() } })
-        6 => shunt.wire.push(mut out, .Ping(7))
-        _ => shunt.wire.push(mut out, .Open(stream))
+        3 => hemo.wire.push(mut out, .End(stream))
+        4 => hemo.wire.push(mut out, .Reset { stream, code: .Cancelled })
+        5 => hemo.wire.push(mut out, .Window { stream, credit: if t.pick(4) == 0 { 300_000 } else { (1 + t.pick(40)).to_u32() } })
+        6 => hemo.wire.push(mut out, .Ping(7))
+        _ => hemo.wire.push(mut out, .Open(stream))
     }
 }
 
 fn greet(mut w: World) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
-    let c = visit(mut w, CONTROL, b"SHUNT\n\x00\x01")?
-    let hello = shunt.wire.HEADER_LEN + shunt.wire.NONCE_LEN
+    let c = visit(mut w, CONTROL, b"HEMO\r\n\x00\x01")?
+    let hello = hemo.wire.HEADER_LEN + hemo.wire.NONCE_LEN
     if !wait_for(mut w, SECOND, { w => w.outside.slots[c].rx.len() >= hello })? { return .None }
-    let nonce = w.outside.slots[c].rx.view_of()[shunt.wire.HEADER_LEN..hello].to_vec()
-    let client_nonce: Vec<u8> = Vec.filled(shunt.wire.NONCE_LEN, 1)
-    let session: Vec<u8> = Vec.filled(shunt.wire.SESSION_LEN, 2)
-    let claim = shunt.auth.Claim { server_nonce: nonce, client_nonce, session, kind: .Http, port: 0, name: "demo" }
-    let proof = shunt.auth.prove(TOKEN, claim)
+    let nonce = w.outside.slots[c].rx.view_of()[hemo.wire.HEADER_LEN..hello].to_vec()
+    let client_nonce: Vec<u8> = Vec.filled(hemo.wire.NONCE_LEN, 1)
+    let session: Vec<u8> = Vec.filled(hemo.wire.SESSION_LEN, 2)
+    let claim = hemo.auth.Claim { server_nonce: nonce, client_nonce, session, kind: .Http, port: 0, name: "demo" }
+    let proof = hemo.auth.prove(TOKEN, claim)
     let bind = std.bytes.Bytes.new()
-    shunt.wire.push(mut bind, .Bind { nonce: claim.client_nonce, session: claim.session, proof, kind: .Http, port: 0, name: "demo" })
+    hemo.wire.push(mut bind, .Bind { nonce: claim.client_nonce, session: claim.session, proof, kind: .Http, port: 0, name: "demo" })
     say(mut w, c, bind)
     if wait_for(mut w, SECOND, { w => w.relay.tunnel_count() == 1 })? { .Some(c) } else { .None }
 }
