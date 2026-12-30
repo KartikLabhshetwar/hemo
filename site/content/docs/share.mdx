@@ -25,15 +25,50 @@ export HEMO_BASIC_AUTH='ann:a long password'
 curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/share.sh | bash -s 3000
 ```
 
-## Vite and other development servers
+## Example: a Vite site
 
-Some development servers refuse names they do not know. You can pass any option of `hemo http` after the port:
+<Steps>
+<Step>
+
+### Make a site
+
+Skip this step if you have one.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/share.sh | bash -s 5173 --host-header rewrite
+npm create vite@latest my-site -- --template vanilla --no-interactive
+cd my-site
+npm install
 ```
 
-A development server can expose your source code. For a link that you give to strangers, share the finished site instead, for example with `npm run build` and `npm run preview`.
+</Step>
+<Step>
+
+### Build it and serve it
+
+```sh
+npm run build
+npm run preview
+```
+
+Vite serves the finished site on port 4173. Do not share `npm run dev` with strangers, because a development server can expose your source code.
+
+</Step>
+<Step>
+
+### Share it
+
+In a second terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/share.sh | bash -s 4173 --host-header rewrite
+```
+
+Open the link on your phone, with Wi-Fi off.
+
+</Step>
+</Steps>
+
+Vite refuses host names it does not know. `--host-header rewrite` sends it `localhost:4173` instead, so you do not have to change its settings. Other servers that check the name, such as Django, need it too. You can pass any other option of `hemo http` after the port as well.
 
 ## How it works
 
