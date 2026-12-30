@@ -4,6 +4,7 @@ set -euo pipefail
 service=${1:?usage: share.sh PORT [hemo http options]}
 shift
 command -v hemo >/dev/null || { echo "install hemo first: https://hemo.kartik-labhshetwar.workers.dev/docs/install" >&2; exit 1; }
+hemo http --help | grep basic-auth >/dev/null || { echo "$(hemo --version) is too old, install the current one: https://hemo.kartik-labhshetwar.workers.dev/docs/install" >&2; exit 1; }
 command -v ssh >/dev/null || { echo "share.sh needs ssh" >&2; exit 1; }
 
 public=$((20000 + RANDOM % 10000))
