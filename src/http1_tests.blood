@@ -1,0 +1,144 @@
+namespace shunt.http1
+
+fn request(text: str) -> RequestHead fails { BadMessage } {
+    let scanned: u64 = 0
+    let .Some(end) = head_end(text, mut scanned)? else { fail BadMessage { status: 0 } }
+    parse_request(text, end)?
+}
+
+fn response(text: str, to_head: bool, asked_upgrade: bool) -> ResponseHead fails { BadMessage } {
+    let scanned: u64 = 0
+    let .Some(end) = head_end(text, mut scanned)? else { fail BadMessage { status: 0 } }
+    parse_response(text, end, to_head, asked_upgrade)?
+}
+
+fn refusal(text: str) -> u16 {
+    try { let _ = request(text)?; 0 } catch { BadMessage { status } => status }
+}
+
+fn response_refused(text: str) -> bool { (try response(text, false, false)) is .Err(_) }
+
+test "a plain request is parsed with its host and framing" {
+    let text = "PROPFIND /a?b=1 HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 5\r\n\r\nhello"
+    let h = request(text)?
+    assert text[h.method.from..h.method.to] == "PROPFIND"
+    assert text[h.target.from..h.target.to] == "/a?b=1"
+    assert text[h.host.from..h.host.to] == "demo.example.com"
+    assert h.body == .Length(5)
+    assert h.keep_alive && !h.upgrade && !h.is_head
+}
+
+test "ambiguous framing that could smuggle a second request is refused" {
+    let start = "POST / HTTP/1.1\r\nHost: a.b\r\n"
+    assert refusal("${start}Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert refusal("${start}Content-Length: 5\r\nContent-Length: 5\r\n\r\n") == 400
+    assert refusal("${start}Content-Length: +5\r\n\r\n") == 400
+    assert refusal("${start}Content-Length: 5, 5\r\n\r\n") == 400
+    assert refusal("${start}Content-Length: 9999999999999999999\r\n\r\n") == 400
+    assert refusal("${start}Transfer-Encoding: xchunked\r\n\r\n") == 501
+    assert refusal("${start}Transfer-Encoding: gzip, chunked\r\n\r\n") == 501
+    assert refusal("${start}Transfer-Encoding : chunked\r\n\r\n") == 400
+    assert refusal("${start}X: a\r\n folded\r\n\r\n") == 400
+    assert refusal("${start}X: a\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert refusal("${start}Host: c.d\r\n\r\n") == 400
+    assert refusal("GET / HTTP/1.1\r\n\r\n") == 400
+    assert refusal("GET / HTTP/2.0\r\nHost: a.b\r\n\r\n") == 505
+    assert refusal("CONNECT a.b:443 HTTP/1.1\r\nHost: a.b\r\n\r\n") == 501
+}
+
+test "a head past the size or field limit is refused" {
+    let big = std.bytes.Bytes.new()
+    big.push_str("GET / HTTP/1.1\r\nHost: a.b\r\nX: ")
+    big.resize(MAX_HEAD, 'a')
+    let scanned: u64 = 0
+    assert (try head_end(big, mut scanned)) is .Err(e) && e.status == 431
+    let many = "GET / HTTP/1.1\r\nHost: a.b\r\n"
+    for _ in 0..MAX_FIELDS { many.push("X: 1\r\n") }
+    many.push("\r\n")
+    assert refusal(many) == 431
+}
+
+test "upgrades need both the token and the field" {
+    assert request("GET /ws HTTP/1.1\r\nHost: a.b\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n")?.upgrade
+    assert !request("GET /ws HTTP/1.1\r\nHost: a.b\r\nUpgrade: websocket\r\n\r\n")?.upgrade
+}
+
+test "response framing follows the status and the request" {
+    assert response("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n", false, false)?.body == .Length(3)
+    assert response("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n", true, false)?.body == .Done
+    assert response("HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\n", false, false)?.body == .Done
+    assert response("HTTP/1.1 100 Continue\r\n\r\n", false, false)?.body == .Done
+    let open = response("HTTP/1.1 200 OK\r\n\r\n", false, false)?
+    assert open.body == .UntilClose && !open.keep_alive
+    assert response("HTTP/1.1 101 Switching Protocols\r\n\r\n", false, true)?.body == .Tunnel
+    assert response_refused("HTTP/1.1 101 Switching Protocols\r\n\r\n")
+    assert response_refused("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert response_refused("HTTP/1.1 2x0 OK\r\n\r\n")
+}
+
+test "a body ends at the same byte however the input is split" {
+    verify.property(seed: 21, trials: 400) { mut t =>
+        let wire = std.bytes.Bytes.new()
+        for _ in 0..t.pick(5) {
+            let n = t.pick(40) + 1
+            wire.push_hex(n, 1 + t.pick(3), .Lower)
+            if t.pick(3) == 0 { wire.push_str(";a=b") }
+            wire.push_str("\r\n")
+            for _ in 0..n { wire.push_byte(t.pick(256).to_u8()) }
+            wire.push_str("\r\n")
+        }
+        wire.push_str("0\r\n")
+        if t.pick(3) == 0 { wire.push_str("X-Trailer: 1\r\n") }
+        wire.push_str("\r\n")
+        let end = wire.len()
+        wire.push_str("GET /smuggled HTTP/1.1\r\n")
+        let body: Body = .Chunked(FIRST_CHUNK)
+        let at: u64 = 0
+        while !(body is .Done) && at < wire.len() {
+            let stop = std.num.min(wire.len(), at + 1 + t.pick(20))
+            let used = body.take(wire.view_of()[at..stop]) ?? return false
+            if used == 0 { return false }
+            at += used
+        }
+        body is .Done && at == end
+    }
+}
+
+test "malformed chunks are refused" {
+    for text in ["z\r\n", "5\nhello", "5\r\nhelloX", ";a\r\n", "1000000000000000\r\n", "0\r\n\nX"] {
+        let body: Body = .Chunked(FIRST_CHUNK)
+        assert (try body.take(text)) is .Err(_)
+    }
+}
+
+test "arbitrary bytes never trap the parsers" {
+    verify.property(seed: 22, trials: 3000) { mut t =>
+        let b = std.bytes.Bytes.new()
+        if t.pick(2) == 0 { b.push_str("GET / HTTP/1.1\r\nHost: a") } else { b.push_str("HTTP/1.1 200") }
+        for _ in 0..t.pick(60) {
+            let bits: [u8; 12] = b"\r\n: \x00;,a0-\x7f\xff"
+            b.push_byte(bits[t.pick(12)])
+        }
+        b.push_str("\r\n\r\n")
+        let scanned: u64 = 0
+        let end = head_end(b, mut scanned) ?? .None
+        if end is .Some(n) {
+            let _ = try parse_request(b, n)
+            let _ = try parse_response(b, n, false, false)
+        }
+        let body: Body = .Chunked(FIRST_CHUNK)
+        let _ = try body.take(b)
+        true
+    }
+}
+
+test "only a single valid label under the domain names a tunnel" {
+    assert label_of("Demo.example.com:8080", "example.com") == .Some("demo")
+    assert label_of("example.com", "example.com") == .None
+    assert label_of("a.b.example.com", "example.com") == .None
+    assert label_of("demo.example.com.evil.net", "example.com") == .None
+    assert label_of("demoXexample.com", "example.com") == .None
+    assert label_of("-a.example.com", "example.com") == .None
+    assert label_of("demo.example.com:80x", "example.com") == .None
+    assert label_of("", "example.com") == .None
+}

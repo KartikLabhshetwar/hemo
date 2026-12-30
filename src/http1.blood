@@ -1,0 +1,377 @@
+namespace shunt.http1
+
+pub const MAX_HEAD: u64 = 32768
+pub const MAX_FIELDS: u64 = 128
+const MAX_CHUNK_LINE: u64 = 256
+const MAX_TRAILER: u64 = 8192
+
+@derive(Copy, Eq, Show)
+pub struct BadMessage {
+    pub status: u16
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChunkStep {
+    Size { value: u64, digits: u64 }
+    Extension { value: u64, seen: u64 }
+    SizeLf { value: u64 }
+    Data { left: u64 }
+    DataCr
+    DataLf
+    TrailerStart { seen: u64 }
+    Trailer { seen: u64 }
+    TrailerLf { seen: u64 }
+    EndLf
+}
+
+@derive(Copy, Eq, Show)
+pub enum Body {
+    Done
+    Length { left: u64 }
+    Chunked(ChunkStep)
+    UntilClose
+    Tunnel
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RequestHead {
+    pub end: u64
+    pub method: Span
+    pub target: Span
+    pub host: Span
+    pub body: Body
+    pub keep_alive: bool
+    pub upgrade: bool
+    pub is_head: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponseHead {
+    pub end: u64
+    pub status: u16
+    pub body: Body
+    pub keep_alive: bool
+}
+
+struct Fields {
+    host: Option<Span>
+    length: Option<u64>
+    chunked: bool
+    close: bool
+    keep_alive: bool
+    upgrade_token: bool
+    upgrade_field: bool
+}
+
+fn is_token(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+'
+        || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+fn same(bytes: [u8], s: Span, lit: str) -> bool {
+    s.to - s.from == lit.len() && std.bytes.eq_ignore_ascii_case(bytes, s.from, s.to, lit)
+}
+
+fn trim(rx: [u8], s: Span) -> Span {
+    let from = s.from
+    let to = s.to
+    while from < to && (rx[from] == ' ' || rx[from] == '\t') { from += 1 }
+    while to > from && (rx[to - 1] == ' ' || rx[to - 1] == '\t') { to -= 1 }
+    Span { from, to }
+}
+
+/// The offset just past the blank line, or `None` while the head is still arriving.
+pub fn head_end(rx: [u8], mut scanned: u64) -> Option<u64> fails { BadMessage } {
+    let from = if scanned > 3 { scanned - 3 } else { 0 }
+    let limit = std.num.min(rx.len(), MAX_HEAD)
+    if from < limit {
+        let at = std.bytes.find(rx, from, limit, b"\r\n\r\n")
+        if at < limit { return .Some(at + 4) }
+    }
+    if rx.len() >= MAX_HEAD { fail BadMessage { status: 431 } }
+    scanned = rx.len()
+    .None
+}
+
+fn line_end(rx: [u8], from: u64, end: u64) -> u64 fails { BadMessage } {
+    let at = std.bytes.find_byte2(rx, from, end, '\r', '\n')
+    if at + 1 >= end || rx[at] != '\r' || rx[at + 1] != '\n' { fail BadMessage { status: 400 } }
+    at
+}
+
+fn parse_length(rx: [u8], s: Span) -> u64 fails { BadMessage } {
+    let n = s.to - s.from
+    if n == 0 || n > 18 { fail BadMessage { status: 400 } }
+    let v: u64 = 0
+    for i in s.from..s.to {
+        if rx[i] < '0' || rx[i] > '9' { fail BadMessage { status: 400 } }
+        v = v * 10 + (rx[i] - '0').to_u64()
+    }
+    v
+}
+
+fn note_connection(rx: [u8], value: Span, mut f: Fields) {
+    let at = value.from
+    while at <= value.to {
+        let comma = std.bytes.find_byte(rx, at, value.to, ',')
+        let item = trim(rx, Span { from: at, to: comma })
+        if same(rx, item, "close") { f.close = true }
+        if same(rx, item, "keep-alive") { f.keep_alive = true }
+        if same(rx, item, "upgrade") { f.upgrade_token = true }
+        at = comma + 1
+    }
+}
+
+fn read_fields(rx: [u8], start: u64, end: u64) -> Fields fails { BadMessage } {
+    let f = Fields { host: .None, length: .None, chunked: false, close: false, keep_alive: false, upgrade_token: false, upgrade_field: false }
+    let at = start
+    let count: u64 = 0
+    while at < end - 2 {
+        let eol = line_end(rx, at, end)?
+        count += 1
+        if count > MAX_FIELDS { fail BadMessage { status: 431 } }
+        let colon = at
+        while colon < eol && is_token(rx[colon]) { colon += 1 }
+        if colon == at || colon == eol || rx[colon] != ':' { fail BadMessage { status: 400 } }
+        for i in colon + 1..eol {
+            if (rx[i] < ' ' && rx[i] != '\t') || rx[i] == 127 { fail BadMessage { status: 400 } }
+        }
+        let name = Span { from: at, to: colon }
+        let value = trim(rx, Span { from: colon + 1, to: eol })
+        match colon - at {
+            4 if same(rx, name, "host") => {
+                if f.host is .Some(_) { fail BadMessage { status: 400 } }
+                f.host = .Some(value)
+            }
+            7 if same(rx, name, "upgrade") => { f.upgrade_field = value.to > value.from }
+            10 if same(rx, name, "connection") => note_connection(rx, value, mut f)
+            14 if same(rx, name, "content-length") => {
+                let n = parse_length(rx, value)?
+                if f.length is .Some(_) { fail BadMessage { status: 400 } }
+                f.length = .Some(n)
+            }
+            17 if same(rx, name, "transfer-encoding") => {
+                if f.chunked || !same(rx, value, "chunked") { fail BadMessage { status: 501 } }
+                f.chunked = true
+            }
+            _ => {}
+        }
+        at = eol + 2
+    }
+    if f.chunked && f.length is .Some(_) { fail BadMessage { status: 400 } }
+    f
+}
+
+fn minor_version(rx: [u8], at: u64, end: u64) -> u8 fails { BadMessage } {
+    if end - at < 8 || !rx[at..at + 7].eq(b"HTTP/1.") { fail BadMessage { status: 505 } }
+    match rx[at + 7] {
+        '0' => 0
+        '1' => 1
+        _ => fail BadMessage { status: 505 }
+    }
+}
+
+const FIRST_CHUNK: ChunkStep = .Size { value: 0, digits: 0 }
+
+pub fn parse_request(rx: [u8], end: u64) -> RequestHead fails { BadMessage } {
+    let eol = line_end(rx, 0, end)?
+    let sp = std.bytes.find_byte(rx, 0, eol, ' ')
+    if sp == 0 || sp == eol || sp > 32 { fail BadMessage { status: 400 } }
+    for i in 0..sp {
+        if !is_token(rx[i]) { fail BadMessage { status: 400 } }
+    }
+    let sp2 = std.bytes.find_byte(rx, sp + 1, eol, ' ')
+    if sp2 == eol || sp2 == sp + 1 { fail BadMessage { status: 400 } }
+    for i in sp + 1..sp2 {
+        if rx[i] <= ' ' || rx[i] == 127 { fail BadMessage { status: 400 } }
+    }
+    let minor = minor_version(rx, sp2 + 1, eol)?
+    if eol != sp2 + 9 { fail BadMessage { status: 400 } }
+    let method = Span { from: 0, to: sp }
+    if rx[0..sp].eq(b"CONNECT") { fail BadMessage { status: 501 } }
+    let f = read_fields(rx, eol + 2, end)?
+    let .Some(host) = f.host else { fail BadMessage { status: 400 } }
+    if minor == 0 && f.chunked { fail BadMessage { status: 400 } }
+    let body: Body = if f.chunked { .Chunked(FIRST_CHUNK) } else {
+        match f.length {
+            .Some(n) if n > 0 => .Length(n)
+            _ => .Done
+        }
+    }
+    RequestHead {
+        end,
+        method,
+        target: Span { from: sp + 1, to: sp2 },
+        host,
+        body,
+        keep_alive: !f.close && (minor == 1 || f.keep_alive),
+        upgrade: minor == 1 && f.upgrade_token && f.upgrade_field,
+        is_head: rx[0..sp].eq(b"HEAD"),
+    }
+}
+
+/// Response framing depends on whether the request was `HEAD` and whether it asked to upgrade.
+pub fn parse_response(rx: [u8], end: u64, to_head: bool, asked_upgrade: bool) -> ResponseHead fails { BadMessage } {
+    let eol = line_end(rx, 0, end)?
+    let minor = minor_version(rx, 0, eol)?
+    if eol < 12 || rx[8] != ' ' || (eol > 12 && rx[12] != ' ') { fail BadMessage { status: 502 } }
+    let status: u16 = 0
+    for i in 9u64..12 {
+        if rx[i] < '0' || rx[i] > '9' { fail BadMessage { status: 502 } }
+        status = status * 10 + (rx[i] - '0').to_u16()
+    }
+    if status < 100 { fail BadMessage { status: 502 } }
+    let f = read_fields(rx, eol + 2, end)?
+    let switching = status == 101
+    if switching && !asked_upgrade { fail BadMessage { status: 502 } }
+    let bodiless = to_head || status < 200 || status == 204 || status == 304
+    let body: Body = if switching { .Tunnel } else if bodiless { .Done } else if f.chunked { .Chunked(FIRST_CHUNK) } else {
+        match f.length {
+            .Some(n) => if n > 0 { .Length(n) } else { .Done }
+            .None => .UntilClose
+        }
+    }
+    ResponseHead {
+        end,
+        status,
+        body,
+        keep_alive: !f.close && (minor == 1 || f.keep_alive) && !(body is .UntilClose | .Tunnel),
+    }
+}
+
+fn hex_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+fn chunk_line_step(step: ChunkStep, b: u8) -> ChunkStep fails { BadMessage } {
+    let bad = BadMessage { status: 400 }
+    match step {
+        .Size { value, digits } => {
+            if hex_value(b) is .Some(d) {
+                if digits >= 15 { fail bad }
+                return .Size { value: value * 16 + d, digits: digits + 1 }
+            }
+            if digits == 0 { fail bad }
+            if b == '\r' { return .SizeLf(value) }
+            if b != ';' { fail bad }
+            .Extension { value, seen: 0 }
+        }
+        .Extension { value, seen } => {
+            if b == '\r' { return .SizeLf(value) }
+            if seen >= MAX_CHUNK_LINE || (b < ' ' && b != '\t') || b == 127 { fail bad }
+            .Extension { value, seen: seen + 1 }
+        }
+        .SizeLf(value) => {
+            if b != '\n' { fail bad }
+            if value == 0 { .TrailerStart(0) } else { .Data(value) }
+        }
+        .DataCr => if b == '\r' { .DataLf } else { fail bad }
+        .DataLf => if b == '\n' { FIRST_CHUNK } else { fail bad }
+        .TrailerStart(seen) => {
+            if b == '\r' { return .EndLf }
+            if !is_token(b) || seen >= MAX_TRAILER { fail bad }
+            .Trailer(seen + 1)
+        }
+        .Trailer(seen) => {
+            if b == '\r' { return .TrailerLf(seen) }
+            if seen >= MAX_TRAILER || (b < ' ' && b != '\t') || b == 127 { fail bad }
+            .Trailer(seen + 1)
+        }
+        .TrailerLf(seen) => if b == '\n' { .TrailerStart(seen) } else { fail bad }
+        .Data(_) | .EndLf => fail bad
+    }
+}
+
+/// How many leading bytes of `bytes` belong to this body; `b` becomes `Done` at its last byte.
+pub fn Body.take(mut b: Body, bytes: [u8]) -> u64 fails { BadMessage } {
+    match b {
+        .Done => 0
+        .UntilClose | .Tunnel => bytes.len()
+        .Length(left) => {
+            let n = std.num.min(left, bytes.len())
+            b = if n == left { .Done } else { .Length(left - n) }
+            n
+        }
+        .Chunked(first) => {
+            let step = first
+            let at: u64 = 0
+            while at < bytes.len() {
+                if step is .Data(left) {
+                    let n = std.num.min(left, bytes.len() - at)
+                    at += n
+                    step = if n == left { .DataCr } else { .Data(left - n) }
+                    continue
+                }
+                if step is .EndLf {
+                    if bytes[at] != '\n' { fail BadMessage { status: 400 } }
+                    b = .Done
+                    return at + 1
+                }
+                step = chunk_line_step(step, bytes[at])?
+                at += 1
+            }
+            b = .Chunked(step)
+            at
+        }
+    }
+}
+
+/// The tunnel label in `host`, when `host` is exactly `<label>.<domain>` with an optional port.
+pub fn label_of(host: [u8], domain: str) -> Option<str> {
+    let colon = std.bytes.find_byte(host, 0, host.len(), ':')
+    for i in colon..host.len() {
+        if i > colon && (host[i] < '0' || host[i] > '9') { return .None }
+    }
+    if colon <= domain.len() + 1 { return .None }
+    let dot = colon - domain.len() - 1
+    if host[dot] != '.' || !std.bytes.eq_ignore_ascii_case(host, dot + 1, colon, domain) { return .None }
+    let text = std.bytes.to_str(host[0..dot]) ?? return .None
+    let label = std.text.ascii_lower_str(text)
+    if valid_label(label) { .Some(label) } else { .None }
+}
+
+pub fn valid_label(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0 || n > 63 || b[0] == '-' || b[n - 1] == '-' { return false }
+    for c in b {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+pub fn reason(status: u16) -> str {
+    match status {
+        400 => "Bad Request"
+        404 => "Not Found"
+        403 => "Forbidden"
+        408 => "Request Timeout"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        _ => "OK"
+    }
+}
+
+/// A complete response that also closes the connection.
+pub fn push_reply(mut out: std.bytes.Bytes, status: u16, content_type: str, body: [u8]) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(" ${reason(status)}\r\nContent-Type: $content_type\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+}
