@@ -115,7 +115,7 @@ function mark() {
 async function refresh() {
   let data;
   try { data = await (await fetch("/api/requests")).json(); } catch { where.textContent = "the hemo client is not running"; return; }
-  where.textContent = (data.address || "connecting") + " \u2192 localhost:" + data.local_port;
+  where.textContent = (data.address || "connecting") + " \u2192 " + data.local;
   const key = JSON.stringify(data.requests.map(r => [r.id, r.outcome, r.status]));
   if (key !== drawn) {
     drawn = key;

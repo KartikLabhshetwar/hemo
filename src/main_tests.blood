@@ -1,0 +1,12 @@
+namespace hemo
+
+fn refused(text: str) -> bool { (try local_target(text)) is .Err(_) }
+
+test "a target is a port alone or a host and a port" {
+    assert local_target("3000")? == ("localhost", 3000)
+    assert local_target("Localhost:3000")? == ("localhost", 3000)
+    assert local_target("192.168.1.5:80")? == ("192.168.1.5", 80)
+    assert local_target("my_web-1.lan:8080")? == ("my_web-1.lan", 8080)
+    assert local_target("[::1]:3000")? == ("::1", 3000)
+    for text in ["", "0", "65536", "web", "web:", ":3000", "web:0", "::1:3000", "[web]:3000", "http://web:3000", "we b:3000", "web:3000/path", "web\r\n:3000"] { assert refused(text) }
+}

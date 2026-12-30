@@ -388,6 +388,44 @@ test "a silent network is noticed by both sides and healed without help" {
     }
 }
 
+test "a client reaches a service on another machine by name, wherever it moves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("web", ["127.0.0.9", "127.0.0.1"])
+        let w = build(CONTROL, 5 * MS)?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        config.local_host = "web"
+        let _ = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+        assert said(w.agents[0].notices, "-> web:${w.origin_port}")
+        assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 200 ")
+
+        w.agents[0].targets = [std.sys.SocketAddr.parse("127.0.0.9:1")?]
+        let lost = ask(mut w, "/", "demo")?
+        assert lost.starts_with("HTTP/1.1 502 ") && !lost.contains("web")
+        assert !wait_for(mut w, 2 * SECOND, { _ => false })?
+        assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 200 ")
+    }
+}
+
+test "a service whose machine never answers is given up after ten seconds" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        w.agents[0].targets = [std.sys.SocketAddr.localhost(w.origin_port)]
+        w.frozen = true
+        let v = visit(mut w, w.relay.http_port(), get("/", "demo"))?
+        assert !wait_for(mut w, SECOND, { _ => false })?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 60 * SECOND })
+        w.frozen = false
+        round(mut w)?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
+        assert !wait_for(mut w, 9 * SECOND, { w => heard(w, v).len() > 0 })?
+        assert wait_for(mut w, 3 * SECOND, { w => heard(w, v).starts_with("HTTP/1.1 502 ") })?
+        assert live(w, 0)
+    }
+}
+
 test "a name belongs to its first client, even for a while after it leaves" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
         let w = simulated(CONTROL, "demo")?

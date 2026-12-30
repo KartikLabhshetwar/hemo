@@ -11,6 +11,7 @@ const LINK_RX: u64 = 262144
 const PUMPS_PER_TURN: u64 = 1024
 const INSPECT_PORTS: u16 = 10
 const BROWSER_LIMIT: u64 = 5 * SECOND
+const CONNECT_LIMIT: u64 = 10 * SECOND
 const PENDING: u64 = std.u64.MAX
 
 pub struct Config {
@@ -18,6 +19,7 @@ pub struct Config {
     pub relay_port: u16
     pub token: str
     pub kind: hemo.wire.Kind = .Http
+    pub local_host: str = "localhost"
     pub local_port: u16
     pub name: str = ""
     pub remote_port: u16 = 0
@@ -47,7 +49,7 @@ enum Role {
 struct Leg {
     flow: hemo.flow.Flow
     raw: bool
-    v6: bool
+    target: u64
     connected: bool
     asked: hemo.http1.Body
     answer: hemo.http1.Body
@@ -69,6 +71,8 @@ pub struct Agent {
     pub socks: hemo.socks.Socks
     pub state: State
     pub address: str
+    targets: Vec<std.sys.SocketAddr>
+    targets_stale: bool
     roles: Vec<Role>
     legs: Vec<Leg>
     spares: Vec<u64>
@@ -96,7 +100,7 @@ fn blank_leg(now: u64) -> Leg {
     Leg {
         flow: hemo.flow.Flow.new(0, 0),
         raw: false,
-        v6: false,
+        target: 0,
         connected: false,
         asked: .Done,
         answer: .Done,
@@ -125,6 +129,8 @@ pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Net, std.sys.Pol
         socks: hemo.socks.Socks.open()?,
         state: .Waiting(0),
         address: "",
+        targets: [],
+        targets_stale: true,
         roles: [],
         legs: [],
         spares: [],
@@ -230,7 +236,7 @@ fn pump_browser(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Pol
 
 fn answer_browser(mut a: Agent, i: u64, end: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
     a.socks.slots[i].finishing = true
-    let reply = a.log.reply(a.socks.slots[i].rx, end, a.inspector, a.address, a.config.local_port, now)
+    let reply = a.log.reply(a.socks.slots[i].rx, end, a.inspector, a.address, a.config.local(), now)
     match reply {
         .Page { content_type, body } => hemo.http1.push_reply(mut a.socks.slots[i].tx, 200, content_type, body)
         .Refuse { status, why } => hemo.http1.push_reply(mut a.socks.slots[i].tx, status, "text/plain; charset=utf-8", "hemo: $why\n")
@@ -247,19 +253,27 @@ fn answer_browser(mut a: Agent, i: u64, end: u64, now: u64) needs { std.sys.Net,
 
 fn has_link(a: Agent) -> bool { !(a.state is .Stopped | .Waiting { .. }) }
 
-fn resolve(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
-    let literal: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch { std.Malformed { .. } => .None }
-    if literal is .Some(_) { return literal }
-    let hosts = std.sys.Dns.resolve(host) ?? return .None
-    let addrs = std.sys.SocketAddr.from_dns(hosts, port) ?? return .None
-    for x in addrs {
-        if x.is_v4() { return .Some(x) }
+/// Where the client sends what it receives, as `HOST:PORT`.
+fn Config.local(c: Config) -> str {
+    if c.local_host.contains(":") { "[${c.local_host}]:${c.local_port}" } else { "${c.local_host}:${c.local_port}" }
+}
+
+/// Every address of `host`, IPv4 first; none when it cannot be found.
+fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host == "localhost" { return [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)] }
+    let literal: Vec<std.sys.SocketAddr> = try { [std.sys.SocketAddr.parse_ip(host, port)?] } catch { std.Malformed { .. } => [] }
+    if literal.len() > 0 { return literal }
+    let hosts = std.sys.Dns.resolve(host) ?? return []
+    let found = std.sys.SocketAddr.from_dns(hosts, port) ?? return []
+    let sorted = found.filter { x => x.is_v4() }
+    for x in found {
+        if x.is_v6() { sorted.push(x) }
     }
-    addrs.get_cloned(0)
+    sorted
 }
 
 fn dial_relay(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
-    let .Some(addr) = resolve(a.config.relay_host, a.config.relay_port) else {
+    let .Some(addr) = resolve(a.config.relay_host, a.config.relay_port).get_cloned(0) else {
         wait_again(mut a, now, "cannot find ${a.config.relay_host}")?
         return
     }
@@ -458,7 +472,7 @@ fn on_ready(mut a: Agent, proof: [u8], address: str, now: u64) needs { std.sys.N
     a.was_live = true
     a.failures = 0
     a.pinged_at = now
-    a.notices.push("$address -> localhost:${a.config.local_port}")
+    a.notices.push("$address -> ${a.config.local()}")
 }
 
 /// Remembers the assigned name or port so a reconnect asks for the same one.
@@ -500,10 +514,14 @@ fn deliver(mut a: Agent, stream: u32, bytes: [u8], now: u64) needs { std.sys.Net
     a.socks.touch(i)
 }
 
-fn connect_local(mut a: Agent, v6: bool) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
-    let port = a.config.local_port
-    let addr = if v6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
-    try { .Some(a.socks.dial(addr)?) } catch { std.sys.IoError { .. } => .None }
+/// Dials the first of the service's addresses from `leg.target` on that can be tried at all.
+fn connect_local(mut a: Agent, mut leg: Leg) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    while a.targets.get_cloned(leg.target) is .Some(addr) {
+        let dialed: Option<u64> = try { .Some(a.socks.dial(addr)?) } catch { std.sys.IoError { .. } => .None }
+        if dialed is .Some(_) { return dialed }
+        leg.target += 1
+    }
+    .None
 }
 
 fn printable(bytes: [u8]) -> str {
@@ -555,12 +573,7 @@ fn start_leg(mut a: Agent, stream: u32, first: [u8], now: u64) needs { std.sys.N
             return
         }
     }
-    let local = connect_local(mut a, false)
-    if local is .None {
-        leg.v6 = true
-        local = connect_local(mut a, true)
-    }
-    let .Some(i) = local else {
+    let .Some(i) = connect_local(mut a, mut leg) else {
         report_unreachable(mut a, mut leg, now)
         return
     }
@@ -576,9 +589,9 @@ fn seat(mut a: Agent, i: u64, move leg: Leg, pending: [u8]) {
 }
 
 fn report_unreachable(mut a: Agent, mut leg: Leg, now: u64) {
-    if leg.raw { leg.flow.reset(mut a.socks, .Unreachable) } else {
-        answer_for(mut a, mut leg, 502, "nothing is listening on localhost:${a.config.local_port}", now)
-    }
+    a.targets_stale = true
+    a.notices.push("cannot connect to ${a.config.local()}")
+    if leg.raw { leg.flow.reset(mut a.socks, .Unreachable) } else { answer_for(mut a, mut leg, 502, "the local service is not running", now) }
     let _ = a.streams.remove(leg.flow.stream)
 }
 
@@ -603,15 +616,16 @@ fn log_request(mut a: Agent, leg: Leg, now: u64) {
 }
 
 /// Moves a leg whose connection never worked to a new socket, keeping the unsent request.
-fn move_leg(mut a: Agent, i: u64, v6: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
+fn move_leg(mut a: Agent, i: u64, target: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let leg = std.mem.replace(mut a.legs[i], blank_leg(now))
     let again = std.mem.take(mut leg.again)
     let pending = if leg.connected { move again } else { std.mem.replace(mut a.socks.slots[i].tx, std.bytes.Bytes.new()) }
     let finishing = a.socks.slots[i].finishing
     leg.connected = false
-    leg.v6 = v6
+    leg.target = target
+    leg.wrote_at = now
     drop_socket(mut a, i)
-    let .Some(j) = connect_local(mut a, v6) else {
+    let .Some(j) = connect_local(mut a, mut leg) else {
         report_unreachable(mut a, mut leg, now)
         return
     }
@@ -625,17 +639,18 @@ fn end_leg(mut a: Agent, i: u64) needs { std.sys.Net, std.sys.Poll } {
 }
 
 fn fail_leg(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    if !a.legs[i].connected && !a.legs[i].v6 {
-        move_leg(mut a, i, true, now)
+    let next = a.legs[i].target + 1
+    if !a.legs[i].connected && next < a.targets.len() {
+        move_leg(mut a, i, next, now)
         return
     }
     if a.legs[i].connected && a.legs[i].again.len() > 0 && a.legs[i].awaiting_head && a.socks.slots[i].rx.len() == 0 {
-        move_leg(mut a, i, false, now)
+        move_leg(mut a, i, 0, now)
         return
     }
     let leg = std.mem.replace(mut a.legs[i], blank_leg(now))
     if !leg.connected { report_unreachable(mut a, mut leg, now) } else if !leg.raw && leg.awaiting_head {
-        answer_for(mut a, mut leg, 502, "localhost:${a.config.local_port} closed the connection without a valid response", now)
+        answer_for(mut a, mut leg, 502, "the local service closed the connection without a valid response", now)
     } else {
         leg.flow.reset(mut a.socks, .BadMessage)
         a.log.cancelled(leg.shown)
@@ -768,12 +783,29 @@ fn left_unread(a: Agent, i: u64, now: u64) -> bool {
     !a.legs[i].raw && a.legs[i].flow.sent_end && a.socks.backlog(i) > 0 && now - a.legs[i].wrote_at > hemo.flow.STALL_LIMIT
 }
 
-fn tick(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+/// Whether a connection to the service got no answer at all, as when its machine is off.
+fn hangs(a: Agent, i: u64, now: u64) -> bool { a.socks.slots[i].connecting && now - a.legs[i].wrote_at > CONNECT_LIMIT }
+
+/// Looks the service up again after it could not be reached, because a container may have moved.
+fn find_service(mut a: Agent) needs { std.sys.Dns } {
+    if !a.targets_stale { return }
+    a.targets_stale = false
+    let found = resolve(a.config.local_host, a.config.local_port)
+    if found.len() > 0 { a.targets = move found } else { a.notices.push("cannot find ${a.config.local_host}") }
+}
+
+fn tick(mut a: Agent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    find_service(mut a)
     for i in 0..a.roles.len() {
         match a.roles[i] {
             .Spare(until) if now >= until => drop_spare(mut a, i)
             .Browser(until) if now >= until => drop_socket(mut a, i)
             .InspectDoor => a.socks.touch(i)
+            .Leg if hangs(a, i, now) => {
+                a.socks.slots[i].connecting = false
+                a.socks.slots[i].broken = true
+                a.socks.touch(i)
+            }
             .Leg if left_unread(a, i, now) => {
                 a.legs[i].flow.reset(mut a.socks, .Cancelled)
                 end_leg(mut a, i)

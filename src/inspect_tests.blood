@@ -2,7 +2,7 @@ namespace hemo.inspect
 
 const PORT: u16 = 4040
 
-fn ask(l: Log, text: str) -> Reply { l.reply(text, text.len(), PORT, "http://demo.tunnel.test", 3000, 5_000_000_000) }
+fn ask(l: Log, text: str) -> Reply { l.reply(text, text.len(), PORT, "http://demo.tunnel.test", "localhost:3000", 5_000_000_000) }
 
 fn status(r: Reply) -> u16 {
     match r {
