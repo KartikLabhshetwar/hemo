@@ -1,0 +1,417 @@
+namespace shunt.tunnel
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1000 * MS
+const TOKEN: str = "correct horse battery staple"
+const CONTROL: u16 = 7835
+
+struct Peer {
+    open: bool
+    greeted: bool
+    asked: shunt.http1.Body
+    mode: Mode
+    text: std.bytes.Bytes
+}
+
+@derive(Copy, Eq, Show)
+enum Mode {
+    Idle
+    Echo
+    Raw
+    Hold
+}
+
+/// A relay, its clients, a local service and visitors, all driven by one thread.
+struct World {
+    relay: shunt.relay.Relay
+    relay_up: bool
+    agents: Vec<shunt.agent.Agent>
+    origin: shunt.socks.Socks
+    origin_door: u64
+    origin_port: u16
+    raw_origin: bool
+    peers: Vec<Peer>
+    outside: shunt.socks.Socks
+    step: u64
+}
+
+fn blank_peer() -> Peer { Peer { open: false, greeted: false, asked: .Done, mode: .Idle, text: std.bytes.Bytes.new() } }
+
+fn relay_config(control: u16) -> shunt.relay.Config {
+    shunt.relay.Config {
+        domain: "tunnel.test",
+        token: TOKEN,
+        http_addr: std.sys.SocketAddr.localhost(0),
+        control_addr: std.sys.SocketAddr.localhost(control),
+        tcp_first: 21000,
+        tcp_last: 21009,
+        max_streams: 64,
+    }
+}
+
+fn build(control: u16, step: u64) -> World needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let relay = shunt.relay.Relay.open(relay_config(control))?
+    let origin = shunt.socks.Socks.open()?
+    let origin_door = origin.listen(std.sys.SocketAddr.localhost(0))?
+    let origin_port = origin.port(origin_door)
+    World {
+        relay,
+        relay_up: true,
+        agents: [],
+        origin,
+        origin_door,
+        origin_port,
+        raw_origin: false,
+        peers: [],
+        outside: shunt.socks.Socks.open()?,
+        step,
+    }
+}
+
+fn World.close(mut w: World) needs { std.sys.Net, std.sys.Poll } {
+    w.relay.close()
+    for i in 0..w.agents.len() { w.agents[i].close() }
+    w.origin.shutdown()
+    w.outside.shutdown()
+}
+
+fn agent_config(w: World, name: str) -> shunt.agent.Config needs { std.sys.Net } {
+    shunt.agent.Config {
+        relay_host: "127.0.0.1",
+        relay_port: w.relay.control_port(),
+        token: TOKEN,
+        local_port: w.origin_port,
+        name: name.clone(),
+    }
+}
+
+fn join(mut w: World, move config: shunt.agent.Config) -> u64 needs { std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    w.agents.push(shunt.agent.Agent.open(move config)?)
+    w.agents.len() - 1
+}
+
+fn round(mut w: World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    if w.relay_up { w.relay.turn(0)? }
+    for i in 0..w.agents.len() { w.agents[i].turn(0)? }
+    serve_origin(mut w)?
+    w.outside.wait(0)?
+    while w.outside.next() is .Some(i) {
+        if !w.outside.is_open(i) { continue }
+        w.outside.fill(i, 64_000_000)
+        let _ = w.outside.flush(i)
+    }
+}
+
+fn wait_for(mut w: World, limit: u64, done: |view World| -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let from = std.sys.Clock.now()
+    loop {
+        round(mut w)?
+        if done(w) { return true }
+        if std.sys.Clock.now() - from > limit { return false }
+        std.sys.Clock.sleep(std.time.nanos(w.step))
+    }
+}
+
+fn live(w: World, i: u64) -> bool { w.agents[i].state == .Live }
+
+fn serve_origin(mut w: World) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    w.origin.wait(0)?
+    while w.origin.next() is .Some(i) {
+        if !w.origin.is_open(i) { continue }
+        if i == w.origin_door {
+            while w.origin.accept(i) is .Some(p) {
+                while w.peers.len() <= p { w.peers.push(blank_peer()) }
+                w.peers[p] = blank_peer()
+                if w.raw_origin { w.peers[p].mode = .Raw }
+                w.origin.touch(p)
+            }
+            continue
+        }
+        w.origin.fill(i, 262144)
+        answer(mut w, i)
+        let _ = w.origin.flush(i)
+        if w.origin.slots[i].broken || (w.origin.slots[i].ended && w.origin.backlog(i) == 0) { w.origin.close(i) }
+    }
+}
+
+fn answer(mut w: World, i: u64) {
+    let rx = std.mem.replace(mut w.origin.slots[i].rx, std.bytes.Bytes.new())
+    if w.peers[i].mode == .Idle {
+        let scanned: u64 = 0
+        let end = (shunt.http1.head_end(rx, mut scanned) ?? .None) ?? {
+            w.origin.slots[i].rx = move rx
+            return
+        }
+        let head = shunt.http1.parse_request(rx, end) ?? return
+        let bytes = rx.view_of()
+        let path = std.bytes.to_str(bytes[head.target.from..head.target.to]) ?? ""
+        let host = std.bytes.to_str(bytes[head.host.from..head.host.to]) ?? ""
+        w.peers[i].asked = head.body
+        match path {
+            "/echo" => {
+                let framing = match head.body {
+                    .Length(n) => "Content-Length: $n"
+                    _ => "Transfer-Encoding: chunked"
+                }
+                w.origin.slots[i].tx.push_str("HTTP/1.1 200 OK\r\n$framing\r\n\r\n")
+                w.peers[i].mode = .Echo
+            }
+            "/hold" => w.peers[i].mode = .Hold
+            "/upgrade" => {
+                w.origin.slots[i].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+                w.peers[i].mode = .Raw
+            }
+            "/nonsense" => w.origin.slots[i].tx.push_str("HELLO\r\n\r\n")
+            _ => {
+                let body = "$path on $host"
+                w.origin.slots[i].tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+            }
+        }
+        rx.consume(end)
+    }
+    match w.peers[i].mode {
+        .Echo => {
+            let used = w.peers[i].asked.take(rx) ?? 0
+            w.origin.slots[i].tx.push_bytes(rx.view_of()[0..used])
+            rx.consume(used)
+            if w.peers[i].asked is .Done { w.peers[i].mode = .Idle }
+        }
+        .Raw => {
+            w.origin.slots[i].tx.push_bytes(rx)
+            rx.clear()
+            if w.origin.slots[i].ended { w.origin.slots[i].finishing = true }
+        }
+        .Idle | .Hold => {}
+    }
+    w.origin.slots[i].rx = move rx
+}
+
+fn visit(mut w: World, port: u16, text: [u8]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let v = w.outside.dial(std.sys.SocketAddr.localhost(port))?
+    w.outside.slots[v].tx.push_bytes(text)
+    w.outside.touch(v)
+    v
+}
+
+fn say(mut w: World, v: u64, text: [u8]) {
+    w.outside.slots[v].tx.push_bytes(text)
+    w.outside.touch(v)
+}
+
+fn heard(w: World, v: u64) -> str { w.outside.slots[v].rx.to_str() ?? "not text" }
+
+fn get(path: str, host: str) -> str { "GET $path HTTP/1.1\r\nHost: $host.tunnel.test\r\n\r\n" }
+
+fn ask(mut w: World, path: str, host: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let v = visit(mut w, w.relay.http_port(), "GET $path HTTP/1.1\r\nHost: $host.tunnel.test\r\nConnection: close\r\n\r\n")?
+    let _ = wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended || w.outside.slots[v].broken })?
+    let text = heard(w, v)
+    w.outside.close(v)
+    text
+}
+
+fn said(notices: Vec<str>, part: str) -> bool { notices.any { n => n.contains(part) } }
+
+test "requests cross real sockets from a visitor to a local service and back" {
+    provide { std.sys.Host } {
+        let w = build(0, MS / 5)?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        let a = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+        assert w.agents[a].address == "http://demo.tunnel.test:${w.relay.http_port()}"
+        let hello = ask(mut w, "/hello", "demo")?
+        assert hello.starts_with("HTTP/1.1 200 OK\r\n") && hello.ends_with("/hello on demo.tunnel.test")
+        assert ask(mut w, "/", "other")?.starts_with("HTTP/1.1 404 ")
+        assert ask(mut w, "/nonsense", "demo")?.starts_with("HTTP/1.1 502 ")
+    }
+}
+
+test "large bodies survive both framings and more than one window" {
+    provide { std.sys.Host } {
+        let w = build(0, MS / 5)?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        let _ = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+        let body = std.bytes.Bytes.new()
+        for n in 0..1_500_000 { body.push_byte((n * 7 % 251).to_u8()) }
+        let sized = std.bytes.Bytes.new()
+        sized.push_str("POST /echo HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: ${body.len()}\r\n\r\n")
+        sized.push_bytes(body)
+        let v = visit(mut w, w.relay.http_port(), sized)?
+        let want = body.len() + "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n".len()
+        assert wait_for(mut w, 20 * SECOND, { w => w.outside.slots[v].rx.len() >= want })?
+        assert w.outside.slots[v].rx.view_of()[want - body.len()..].eq(body)
+
+        w.outside.slots[v].rx.clear()
+        say(mut w, v, "POST /echo HTTP/1.1\r\nHost: demo.tunnel.test\r\nTransfer-Encoding: chunked\r\n\r\n")
+        say(mut w, v, "5\r\nhello\r\n")
+        assert wait_for(mut w, 5 * SECOND, { w => heard(w, v).ends_with("5\r\nhello\r\n") })?
+        say(mut w, v, "6;x=y\r\n world\r\n0\r\n\r\n")
+        assert wait_for(mut w, 5 * SECOND, { w => heard(w, v).ends_with("6;x=y\r\n world\r\n0\r\n\r\n") })?
+    }
+}
+
+test "an upgraded connection carries bytes both ways until either side closes" {
+    provide { std.sys.Host } {
+        let w = build(0, MS / 5)?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        let _ = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+        let v = visit(mut w, w.relay.http_port(), "GET /upgrade HTTP/1.1\r\nHost: demo.tunnel.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")?
+        assert wait_for(mut w, 5 * SECOND, { w => heard(w, v).starts_with("HTTP/1.1 101 ") && heard(w, v).ends_with("\r\n\r\n") })?
+        w.outside.slots[v].rx.clear()
+        say(mut w, v, "ping")
+        assert wait_for(mut w, 5 * SECOND, { w => heard(w, v) == "ping" })?
+        w.outside.slots[v].finishing = true
+        w.outside.touch(v)
+        assert wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended })?
+    }
+}
+
+test "a raw tcp tunnel carries bytes on the port it was given" {
+    provide { std.sys.Host } {
+        let w = build(0, MS / 5)?
+        defer w.close()
+        w.raw_origin = true
+        let config = agent_config(w, "")
+        config.kind = .Tcp
+        let a = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+        let address = w.agents[a].address.clone()
+        assert address.starts_with("tcp://tunnel.test:210")
+        let port = std.num.parse_u64(address["tcp://tunnel.test:".len()..])?.to_u16()
+        let v = visit(mut w, port, b"\x00\xffraw")?
+        assert wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].rx.view_of().eq(b"\x00\xffraw") })?
+        w.outside.slots[v].finishing = true
+        w.outside.touch(v)
+        assert wait_for(mut w, 5 * SECOND, { w => w.outside.slots[v].ended })?
+    }
+}
+
+test "a wrong token is refused and the client gives up" {
+    provide { std.sys.Host } {
+        let w = build(0, MS / 5)?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        config.token = "not the token at all"
+        let a = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => w.agents[0].state == .Stopped })?
+        assert said(w.agents[a].notices, "the token is wrong")
+        assert w.relay.tunnel_count() == 0
+    }
+}
+
+fn simulated(control: u16, name: str) -> World needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let w = build(control, 5 * MS)?
+    let config = agent_config(w, name)
+    let _ = join(mut w, move config)?
+    let _ = wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+    w
+}
+
+test "the client backs off while the relay is away and comes back under the same random name" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = simulated(CONTROL, "")?
+        defer w.close()
+        let first = w.agents[0].address.clone()
+        assert first.starts_with("http://")
+        w.relay.close()
+        w.relay_up = false
+        assert wait_for(mut w, SECOND, { w => w.agents[0].state is .Waiting { .. } })?
+        w.agents[0].notices.clear()
+        assert !wait_for(mut w, 120 * SECOND, { w => live(w, 0) })?
+        let tries = w.agents[0].notices.len()
+        assert tries >= 6 && tries <= 12
+        w.relay = shunt.relay.Relay.open(relay_config(CONTROL))?
+        w.relay_up = true
+        assert wait_for(mut w, 31 * SECOND, { w => live(w, 0) })?
+        let label = first["http://".len()..first.len() - ":00000".len()]
+        assert w.agents[0].address.contains(label)
+    }
+}
+
+test "a silent network is noticed by both sides and healed without help" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        assert wait_for(mut w, 200 * SECOND, { w => !live(w, 0) })? == false
+        std.sim.NetCtrl.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.loopback(CONTROL))
+        let from = std.sys.Clock.now()
+        assert wait_for(mut w, 60 * SECOND, { w => !live(w, 0) && w.relay.tunnel_count() == 0 })?
+        assert std.sys.Clock.now() - from > 25 * SECOND
+        std.sim.NetCtrl.heal_all()
+        assert wait_for(mut w, 31 * SECOND, { w => live(w, 0) })?
+        assert ask(mut w, "/back", "demo")?.ends_with("/back on demo.tunnel.test")
+    }
+}
+
+test "a name belongs to its first client, even for a while after it leaves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        let _ = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => w.agents[1].state == .Stopped })?
+        assert said(w.agents[1].notices, "in use")
+        assert live(w, 0)
+        w.agents[0].close()
+        let _ = w.agents.swap_remove(0)?
+        assert wait_for(mut w, 5 * SECOND, { w => w.relay.tunnel_count() == 0 })?
+        assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 404 ")
+
+        let config = agent_config(w, "demo")
+        let early = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => w.agents[early].state == .Stopped })?
+        assert !wait_for(mut w, 121 * SECOND, { _ => false })?
+        let config = agent_config(w, "demo")
+        let late = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, late) })?
+    }
+}
+
+test "slow heads, idle handshakes and lost clients end on time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        let slow = visit(mut w, w.relay.http_port(), "GET / HT")?
+        let mute = visit(mut w, CONTROL, "")?
+        let rude = visit(mut w, CONTROL, "GET / HTTP/1.1\r\n\r\n")?
+        let held = visit(mut w, w.relay.http_port(), get("/hold", "demo"))?
+        assert wait_for(mut w, SECOND, { w => w.outside.slots[rude].ended || w.outside.slots[rude].broken })?
+        assert !wait_for(mut w, 8 * SECOND, { w => w.outside.slots[slow].ended || w.outside.slots[mute].ended })?
+        assert wait_for(mut w, 4 * SECOND, { w => w.outside.slots[slow].ended && w.outside.slots[mute].ended })?
+        assert heard(w, slow).starts_with("HTTP/1.1 408 ")
+        assert heard(w, held) == ""
+        w.agents[0].close()
+        let _ = w.agents.swap_remove(0)?
+        assert wait_for(mut w, 5 * SECOND, { w => w.outside.slots[held].ended })?
+        assert heard(w, held).starts_with("HTTP/1.1 502 ")
+    }
+}
+
+test "requests are answered whole while reads and writes are short, late and refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 4, base_delay_ns: MS, max_jitter_ns: 20 * MS })
+        let visitors: Vec<u64> = []
+        for n in 0..20 { visitors.push(visit(mut w, w.relay.http_port(), get("/item$n", "demo"))?) }
+        assert wait_for(mut w, 60 * SECOND, { w => visitors.all { v => heard(w, v).ends_with(" on demo.tunnel.test") } })?
+        for n in 0..20 { assert heard(w, visitors[n]).ends_with("\r\n\r\n/item$n on demo.tunnel.test") }
+        assert live(w, 0)
+    }
+}
+
+test "one tunnel cannot hold more than its share of open requests" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = simulated(CONTROL, "demo")?
+        defer w.close()
+        for _ in 0..64 { let _ = visit(mut w, w.relay.http_port(), get("/hold", "demo"))? }
+        assert !wait_for(mut w, SECOND, { _ => false })?
+        assert ask(mut w, "/", "demo")?.starts_with("HTTP/1.1 503 ")
+        assert live(w, 0)
+    }
+}
