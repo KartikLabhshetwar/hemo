@@ -1,0 +1,86 @@
+namespace shunt.tunnel
+
+const OPENERS: [str; 4] = [
+    "GET / HTTP/1.1\r\nHost: demo.tunnel.test\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: demo.tunnel.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: demo.tunnel.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: 50\r\n\r\n",
+]
+
+const PIECES: [str; 14] = [
+    "GET / HTTP/1.1\r\n", "POST /echo HTTP/1.1\r\n", "Host: demo.tunnel.test\r\n", "Host: evil.tunnel.test\r\n", "\r\n",
+    "Transfer-Encoding: chunked\r\n", "Content-Length: 5\r\n", "Connection: Upgrade\r\nUpgrade: x\r\n", "5\r\nhello\r\n", "0\r\n\r\n",
+    "hello", "ffffffffffffff\r\n", "\u{0}\n:", "HTTP/1.1 101 X\r\n\r\n",
+]
+
+fn draw_answer(mut t: std.Tape) -> str {
+    let answers: [str; 7] = [
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 100 Continue\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\n", "hello", "0\r\n\r\n",
+    ]
+    answers[t.pick(answers.len())].clone()
+}
+
+/// A client that knows the token but sends whatever the tape says once its tunnel is live.
+fn hostile_frame(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let stream = (1 + t.pick(4)).to_u32()
+    match t.pick(8) {
+        0 | 1 | 2 => {
+            let text = draw_answer(mut t)
+            shunt.wire.push_data(mut out, stream, text)
+        }
+        3 => shunt.wire.push(mut out, .End(stream))
+        4 => shunt.wire.push(mut out, .Reset { stream, code: .Cancelled })
+        5 => shunt.wire.push(mut out, .Window { stream, credit: if t.pick(4) == 0 { 300_000 } else { (1 + t.pick(40)).to_u32() } })
+        6 => shunt.wire.push(mut out, .Ping(7))
+        _ => shunt.wire.push(mut out, .Open(stream))
+    }
+}
+
+fn greet(mut w: World) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let c = visit(mut w, CONTROL, b"SHUNT\n\x00\x01")?
+    let hello = shunt.wire.HEADER_LEN + shunt.wire.NONCE_LEN
+    if !wait_for(mut w, SECOND, { w => w.outside.slots[c].rx.len() >= hello })? { return .None }
+    let nonce = w.outside.slots[c].rx.view_of()[shunt.wire.HEADER_LEN..hello].to_vec()
+    let client_nonce: Vec<u8> = Vec.filled(shunt.wire.NONCE_LEN, 1)
+    let session: Vec<u8> = Vec.filled(shunt.wire.SESSION_LEN, 2)
+    let claim = shunt.auth.Claim { server_nonce: nonce, client_nonce, session, kind: .Http, port: 0, name: "demo" }
+    let proof = shunt.auth.prove(TOKEN, claim)
+    let bind = std.bytes.Bytes.new()
+    shunt.wire.push(mut bind, .Bind { nonce: claim.client_nonce, session: claim.session, proof, kind: .Http, port: 0, name: "demo" })
+    say(mut w, c, bind)
+    if wait_for(mut w, SECOND, { w => w.relay.tunnel_count() == 1 })? { .Some(c) } else { .None }
+}
+
+fn survives(mut t: std.Tape) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+    let w = build(CONTROL, 5 * MS)?
+    defer w.close()
+    let .Some(client) = greet(mut w)? else { return false }
+    let visitors: Vec<u64> = []
+    for _ in 0..4 { visitors.push(visit(mut w, w.relay.http_port(), OPENERS[t.pick(OPENERS.len())])?) }
+    round(mut w)?
+    for _ in 0..1 + t.pick(20) {
+        if t.pick(2) == 0 {
+            let out = std.bytes.Bytes.new()
+            hostile_frame(mut t, mut out)
+            if t.pick(8) == 0 { out.push_byte(t.pick(256).to_u8()) }
+            say(mut w, client, out)
+        } else {
+            let v = visitors[t.pick(visitors.len())]
+            say(mut w, v, PIECES[t.pick(PIECES.len())])
+        }
+        if t.pick(3) == 0 { round(mut w)? }
+        if t.pick(12) == 0 { w.outside.close(visitors[t.pick(visitors.len())]) }
+    }
+    let _ = wait_for(mut w, 200 * MS, { _ => false })?
+    w.outside.close(client)
+    let config = agent_config(w, "honest")
+    let _ = join(mut w, move config)?
+    wait_for(mut w, 5 * SECOND, { w => live(w, 0) })? && ask(mut w, "/ok", "honest")?.ends_with("/ok on honest.tunnel.test")
+}
+
+test "a relay outlives a hostile client and hostile visitors" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        verify.property(seed: 11, trials: 1000) { mut t => survives(mut t) ?? false }
+    }
+}
