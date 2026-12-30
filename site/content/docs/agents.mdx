@@ -11,13 +11,13 @@ hemo is a self-hosted ngrok alternative. One program is both the relay
 (`hemo server`) and the client (`hemo http` and `hemo tcp`).
 
 1. Read https://hemo.kartik-labhshetwar.workers.dev/llms-full.txt
-   It holds all the docs. Check flags with `hemo http --help`, do not guess them.
+   It holds all the docs.
 2. Ask me which port to share, and which of these I have:
    a. nothing yet, I only want to try it on this machine
    b. a server with a public IP address, but no domain
    c. a server and a domain
    d. a relay that already runs
-3. If `hemo --version` fails, install it.
+3. If `hemo --version` fails, install it. Check flags with `hemo http --help`.
    macOS and Linux: curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/install.sh | sh
    Windows: irm https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/install.ps1 | iex
 4. Follow the page for my case: a. Quickstart, b. Without a domain,
@@ -26,7 +26,9 @@ hemo is a self-hosted ngrok alternative. One program is both the relay
    the URL, the address of the inspector, and how to stop hemo.
 
 Rules:
-- Keep the token in the HEMO_TOKEN variable. Do not print it or commit it.
+- Make the token yourself with `openssl rand -hex 24`, and give it to the relay
+  and the client in the HEMO_TOKEN variable. Do not print it or commit it.
+- In case a, start the relay with `--control 127.0.0.1:7835`.
 - Ask me before you use sudo, change DNS or a firewall, or expose a port to
   the internet. Anyone with the URL can reach that port.
 - Tell me that the link between client and relay is not encrypted.

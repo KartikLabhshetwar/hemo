@@ -11,10 +11,12 @@ You need hemo and a local web server. This page uses port 3000. If you have noth
 ### Start a relay
 
 ```sh
-hemo server --domain localhost
+hemo server --domain localhost --control 127.0.0.1:7835
 ```
 
 It prints a random token, because you did not give it one. Copy it.
+
+`--control 127.0.0.1:7835` lets only this machine connect a client. Without it, the relay accepts clients from your network.
 
 </Step>
 <Step>
@@ -42,5 +44,18 @@ The client prints one line for each request. Open `http://localhost:4040` to loo
 
 </Step>
 </Steps>
+
+Press Ctrl+C in each terminal to stop.
+
+## If a port is busy
+
+Choose other ports for the relay, and tell the client where it is:
+
+```sh
+hemo server --domain localhost --http 127.0.0.1:8081 --control 127.0.0.1:7836
+hemo http 3000 --subdomain demo --server localhost:7836 --token <the token>
+```
+
+Then visit `http://demo.localhost:8081`. The inspector finds a free port by itself.
 
 To let other people in, [host the relay on a server](/docs/self-host).
