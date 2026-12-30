@@ -5,6 +5,8 @@ const NAME_HOLD: u64 = 120 * SECOND
 const HEAD_LIMIT: u64 = 10 * SECOND
 const IDLE_LIMIT: u64 = 180 * SECOND
 const STALL_LIMIT: u64 = 60 * SECOND
+const RAW_STALL_LIMIT: u64 = 900 * SECOND
+const HANDSHAKES: u64 = 256
 const LINGER: u64 = 2 * SECOND
 const VISITOR_RX: u64 = 65536
 const LINK_RX: u64 = 262144
@@ -22,7 +24,7 @@ pub struct Config {
     pub tcp_last: u16 = 20999
     pub max_streams: u64 = 256
     pub max_tunnels: u64 = 1024
-    pub max_sockets: u64 = 8192
+    pub max_visitors: u64 = 8192
 }
 
 @derive(Copy, Eq, Show)
@@ -65,10 +67,12 @@ struct Visitor {
     asked: hemo.http1.Body
     answer: hemo.http1.Body
     awaiting_head: bool
+    answered: bool
     to_head: bool
     upgrading: bool
     keep_alive: bool
     closing: bool
+    served: bool
     moved_at: u64
 }
 
@@ -86,6 +90,9 @@ pub struct Relay {
     visitors: Vec<Visitor>
     claims: std.SecureMap<str, Claim>
     live_tunnels: u64
+    links_open: u64
+    visitors_open: u64
+    pool: u64
     next_tick: u64
     http_door: u64
     control_door: u64
@@ -117,10 +124,12 @@ fn blank_visitor(now: u64, raw: bool) -> Visitor {
         asked: .Done,
         answer: .Done,
         awaiting_head: false,
+        answered: false,
         to_head: false,
         upgrading: false,
         keep_alive: true,
         closing: false,
+        served: false,
         moved_at: now,
     }
 }
@@ -135,6 +144,9 @@ pub fn Relay.open(move config: Config) -> Relay needs { std.sys.Net, std.sys.Pol
         visitors: [],
         claims: std.SecureMap.new()?,
         live_tunnels: 0,
+        links_open: 0,
+        visitors_open: 0,
+        pool: hemo.flow.GROWTH_POOL,
         next_tick: 0,
         http_door: 0,
         control_door: 0,
@@ -193,7 +205,8 @@ fn pump_door(mut r: Relay, door: u64, now: u64) needs { std.sys.Net, std.sys.Pol
     let role = r.roles[door]
     for _ in 0..ACCEPT_BATCH {
         let .Some(i) = r.socks.accept(door) else { return }
-        if r.socks.live > r.config.max_sockets {
+        let full = if role == .ControlDoor { r.links_open >= r.config.max_tunnels + HANDSHAKES } else { r.visitors_open >= r.config.max_visitors }
+        if full {
             r.socks.close(i)
             continue
         }
@@ -201,14 +214,16 @@ fn pump_door(mut r: Relay, door: u64, now: u64) needs { std.sys.Net, std.sys.Pol
             .ControlDoor => {
                 set_role(mut r, i, .Link)
                 r.tunnels[i] = blank_tunnel(now)
+                r.links_open += 1
             }
             .TcpDoor(link) => {
-                if r.tunnels[link].streams.len() >= r.config.max_streams {
+                if !has_room(r, link) {
                     r.socks.close(i)
                     continue
                 }
                 set_role(mut r, i, .Visitor)
                 r.visitors[i] = blank_visitor(now, true)
+                r.visitors_open += 1
                 r.visitors[i].asked = .Tunnel
                 r.visitors[i].answer = .Tunnel
                 open_stream(mut r, i, link)
@@ -216,11 +231,17 @@ fn pump_door(mut r: Relay, door: u64, now: u64) needs { std.sys.Net, std.sys.Pol
             _ => {
                 set_role(mut r, i, .Visitor)
                 r.visitors[i] = blank_visitor(now, false)
+                r.visitors_open += 1
             }
         }
         r.socks.touch(i)
     }
     if r.socks.slots[door].can_read { r.socks.touch(door) }
+}
+
+/// Whether a tunnel can take one more stream; a client that stopped reading cannot.
+fn has_room(r: Relay, link: u64) -> bool {
+    r.tunnels[link].streams.len() < r.config.max_streams && r.socks.backlog(link) < hemo.flow.LINK_FULL
 }
 
 fn open_stream(mut r: Relay, i: u64, link: u64) {
@@ -236,6 +257,7 @@ fn open_stream(mut r: Relay, i: u64, link: u64) {
 fn release_stream(mut r: Relay, i: u64) {
     if !r.visitors[i].live { return }
     r.visitors[i].live = false
+    r.visitors[i].flow.shrink(mut r.pool)
     let link = r.visitors[i].flow.link
     let _ = r.tunnels[link].streams.remove(r.visitors[i].flow.stream)
 }
@@ -248,6 +270,7 @@ fn abandon_stream(mut r: Relay, i: u64, code: hemo.wire.ResetCode) {
 
 fn drop_visitor(mut r: Relay, i: u64) needs { std.sys.Net, std.sys.Poll } {
     abandon_stream(mut r, i, .Cancelled)
+    r.visitors_open -= 1
     r.roles[i] = .Vacant
     r.socks.close(i)
 }
@@ -267,7 +290,10 @@ fn refuse(mut r: Relay, i: u64, status: u16, text: str, now: u64) {
 
 /// Ends an exchange that failed after it was opened: an error page if nothing was sent yet, else a cut connection.
 fn fail_exchange(mut r: Relay, i: u64, status: u16, text: str, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    if !r.visitors[i].raw && r.visitors[i].awaiting_head { refuse(mut r, i, status, text, now) } else { drop_visitor(mut r, i) }
+    if r.visitors[i].raw { drop_visitor(mut r, i) } else if r.visitors[i].awaiting_head { refuse(mut r, i, status, text, now) } else if r.visitors[i].answered {
+        abandon_stream(mut r, i, .Cancelled)
+        close_after_flush(mut r, i, now)
+    } else { drop_visitor(mut r, i) }
 }
 
 fn pump_visitor(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -275,7 +301,7 @@ fn pump_visitor(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Pol
     let wrote = r.socks.flush(i)
     if wrote > 0 {
         r.visitors[i].moved_at = now
-        if r.visitors[i].live { r.visitors[i].flow.consumed(mut r.socks, wrote) }
+        if r.visitors[i].live { r.visitors[i].flow.consumed(mut r.socks, wrote, r.socks.backlog(i) == 0, mut r.pool) }
     }
     if r.socks.slots[i].broken {
         drop_visitor(mut r, i)
@@ -338,7 +364,7 @@ fn route(mut r: Relay, i: u64, head: hemo.http1.RequestHead, rx: std.bytes.Bytes
         refuse(mut r, i, 404, "no tunnel named $label is connected", now)
         return
     }
-    if r.tunnels[l].streams.len() >= r.config.max_streams {
+    if !has_room(r, l) {
         refuse(mut r, i, 503, "tunnel $label has too many open requests", now)
         return
     }
@@ -346,6 +372,8 @@ fn route(mut r: Relay, i: u64, head: hemo.http1.RequestHead, rx: std.bytes.Bytes
     r.visitors[i].asked = head.body
     r.visitors[i].answer = .Done
     r.visitors[i].awaiting_head = true
+    r.visitors[i].answered = false
+    r.visitors[i].served = true
     r.visitors[i].to_head = head.is_head
     r.visitors[i].upgrading = head.upgrade
     r.visitors[i].keep_alive = head.keep_alive
@@ -382,7 +410,7 @@ fn forward_request(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.
         }
         if r.socks.slots[i].rx.len() == 0 { r.visitors[i].flow.finish(mut r.socks) }
     }
-    finish_raw(mut r, i)
+    if r.visitors[i].answered && r.visitors[i].flow.sent_end { end_exchange(mut r, i, now) } else { finish_raw(mut r, i) }
 }
 
 fn finish_raw(mut r: Relay, i: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -501,7 +529,9 @@ fn on_frame(mut r: Relay, link: u64, move frame: hemo.wire.Frame, now: u64) need
                 r.socks.touch(v)
             }
         }
-        .Ping(token) if phase == .Live => hemo.wire.push(mut r.socks.slots[link].tx, .Pong(token))
+        .Ping(token) if phase == .Live => {
+            if r.socks.backlog(link) < hemo.flow.LINK_FULL { hemo.wire.push(mut r.socks.slots[link].tx, .Pong(token)) }
+        }
         .Pong(_) if phase == .Live => {}
         _ => fail hemo.wire.BadFrame {}
     }
@@ -627,6 +657,7 @@ fn close_link(mut r: Relay, link: u64, now: u64) needs { std.sys.Net, std.sys.Po
         r.roles[door] = .Vacant
         r.socks.close(door)
     }
+    r.links_open -= 1
     r.tunnels[link] = blank_tunnel(now)
     r.roles[link] = .Vacant
     r.socks.close(link)
@@ -681,9 +712,14 @@ fn on_end(mut r: Relay, v: u64, now: u64) needs { std.sys.Net, std.sys.Poll } fa
         fail_exchange(mut r, v, 502, "the local service closed the connection early", now)
         return
     }
-    let reusable = r.visitors[v].flow.sent_end && r.visitors[v].keep_alive
-    abandon_stream(mut r, v, .Cancelled)
-    if reusable {
+    r.visitors[v].answered = true
+    if r.visitors[v].flow.sent_end { end_exchange(mut r, v, now) }
+}
+
+/// Finishes an exchange whose request and response both went through whole.
+fn end_exchange(mut r: Relay, v: u64, now: u64) {
+    release_stream(mut r, v)
+    if r.visitors[v].keep_alive {
         r.socks.rest(v)
         r.socks.touch(v)
     } else {
@@ -724,7 +760,11 @@ fn tick_visitor(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Pol
     if !r.visitors[i].live {
         if r.visitors[i].scanned > 0 {
             if idle > HEAD_LIMIT { refuse(mut r, i, 408, "the request took too long to arrive", now) }
-        } else if idle > IDLE_LIMIT { drop_visitor(mut r, i) }
+        } else if idle > (if r.visitors[i].served { IDLE_LIMIT } else { HEAD_LIMIT }) { drop_visitor(mut r, i) }
+        return
+    }
+    if r.visitors[i].flow.blocked && idle > (if r.visitors[i].raw { RAW_STALL_LIMIT } else { STALL_LIMIT }) {
+        fail_exchange(mut r, i, 504, "the local service stopped reading the request", now)
         return
     }
     let waiting_for_body = !r.visitors[i].raw && !(r.visitors[i].asked is .Done) && !r.visitors[i].flow.blocked

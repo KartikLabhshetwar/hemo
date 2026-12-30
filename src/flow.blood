@@ -1,7 +1,9 @@
 namespace hemo.flow
 
-pub const LINK_HIGH: u64 = 1048576
-pub const LINK_LOW: u64 = 262144
+pub const LINK_HIGH: u64 = 262144
+pub const LINK_LOW: u64 = 65536
+pub const LINK_FULL: u64 = 1310720
+pub const GROWTH_POOL: u64 = 67108864
 pub const PING_EVERY: u64 = 15_000_000_000
 pub const LINK_SILENCE: u64 = 45_000_000_000
 pub const HANDSHAKE_LIMIT: u64 = 10_000_000_000
@@ -12,6 +14,7 @@ pub struct Flow {
     pub stream: u32
     pub window: u64
     pub budget: u64
+    pub size: u64
     pub owed: u64
     pub sent_end: bool
     pub got_end: bool
@@ -24,6 +27,7 @@ pub fn Flow.new(link: u64, stream: u32) -> Flow {
         stream,
         window: hemo.wire.WINDOW,
         budget: hemo.wire.WINDOW,
+        size: hemo.wire.WINDOW,
         owed: 0,
         sent_end: false,
         got_end: false,
@@ -82,20 +86,31 @@ pub fn Flow.receive(mut f: Flow, n: u64) fails { hemo.wire.BadFrame } {
     f.budget -= n
 }
 
-/// Returns credit for `n` bytes that have left this process.
-pub fn Flow.consumed(mut f: Flow, mut s: hemo.socks.Socks, n: u64) {
+/// Returns credit for `n` bytes that have left this process, and doubles the window of a reader that keeps up while `pool` lasts.
+pub fn Flow.consumed(mut f: Flow, mut s: hemo.socks.Socks, n: u64, keeps_up: bool, mut pool: u64) {
     if f.is_quiet() { return }
     f.owed += n
-    if f.owed < hemo.wire.WINDOW / 2 || f.got_end { return }
+    if f.owed < f.size / 2 || f.got_end { return }
+    if keeps_up && f.size < hemo.wire.MAX_WINDOW && pool >= f.size {
+        pool -= f.size
+        f.owed += f.size
+        f.size *= 2
+    }
     hemo.wire.push(mut s.slots[f.link].tx, .Window { stream: f.stream, credit: f.owed.to_u32() })
     f.budget += f.owed
     f.owed = 0
     s.touch(f.link)
 }
 
+/// Gives window growth back to `pool` once the stream is over.
+pub fn Flow.shrink(mut f: Flow, mut pool: u64) {
+    pool += f.size - hemo.wire.WINDOW
+    f.size = hemo.wire.WINDOW
+}
+
 pub fn Flow.credit(mut f: Flow, n: u32) fails { hemo.wire.BadFrame } {
     f.window += n.to_u64()
-    if f.window > hemo.wire.WINDOW { fail hemo.wire.BadFrame {} }
+    if f.window > hemo.wire.MAX_WINDOW { fail hemo.wire.BadFrame {} }
 }
 
 /// Keeps a link honest: pings when due and reports a peer that has gone silent.

@@ -13,7 +13,8 @@ pub const SESSION_LEN: u64 = 16
 pub const MAX_NAME: u64 = 63
 pub const MAX_ADDRESS: u64 = 300
 pub const MAX_MESSAGE: u64 = 200
-pub const WINDOW: u64 = 262144
+pub const WINDOW: u64 = 65536
+pub const MAX_WINDOW: u64 = 4194304
 
 @derive(Copy, Eq, Show)
 pub enum Kind {

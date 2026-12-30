@@ -85,6 +85,7 @@ pub struct Agent {
     starved: bool
     next_tick: u64
     log: hemo.inspect.Log
+    pool: u64
     pub inspector: u16
     pub notices: Vec<str>
 }
@@ -138,6 +139,7 @@ pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Net, std.sys.Pol
         starved: false,
         next_tick: 0,
         log: hemo.inspect.Log.new(),
+        pool: hemo.flow.GROWTH_POOL,
         inspector: 0,
         notices: [],
     }
@@ -149,6 +151,7 @@ pub fn Agent.open(move config: Config) -> Agent needs { std.sys.Net, std.sys.Pol
 fn open_inspector(mut a: Agent) needs { std.sys.Net, std.sys.Poll } {
     for n in 0..INSPECT_PORTS {
         let port = a.config.inspect_port.saturating_add(n)
+        if port == a.config.local_port { continue }
         let door = a.socks.listen(std.sys.SocketAddr.localhost(port)) ?? continue
         set_role(mut a, door, .InspectDoor)
         a.log.on = true
@@ -299,7 +302,10 @@ fn stop(mut a: Agent, why: str) needs { std.sys.Net, std.sys.Poll } {
 }
 
 fn drop_socket(mut a: Agent, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    if a.roles[i] == .Leg { a.log.cancelled(a.legs[i].shown) }
+    if a.roles[i] == .Leg {
+        a.log.cancelled(a.legs[i].shown)
+        a.legs[i].flow.shrink(mut a.pool)
+    }
     a.roles[i] = .Vacant
     a.socks.close(i)
 }
@@ -400,7 +406,7 @@ fn on_frame(mut a: Agent, move frame: hemo.wire.Frame, now: u64) needs { std.sys
             }
         }
         .Ping(token) if a.state == .Live => {
-            hemo.wire.push(mut a.socks.slots[a.link].tx, .Pong(token))
+            if a.socks.backlog(a.link) < hemo.flow.LINK_FULL { hemo.wire.push(mut a.socks.slots[a.link].tx, .Pong(token)) }
         }
         .Pong(_) if a.state == .Live => {}
         _ => fail hemo.wire.BadFrame {}
@@ -630,6 +636,7 @@ fn fail_leg(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } 
         leg.flow.reset(mut a.socks, .BadMessage)
         a.log.cancelled(leg.shown)
     }
+    leg.flow.shrink(mut a.pool)
     let _ = a.streams.remove(leg.flow.stream)
     drop_socket(mut a, i)
 }
@@ -639,7 +646,7 @@ fn pump_leg(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } 
     if !a.socks.slots[i].broken { a.legs[i].connected = true }
     a.socks.fill(i, LEG_RX)
     let wrote = a.socks.flush(i)
-    if wrote > 0 { a.legs[i].flow.consumed(mut a.socks, wrote) }
+    if wrote > 0 { a.legs[i].flow.consumed(mut a.socks, wrote, a.socks.backlog(i) == 0, mut a.pool) }
     a.legs[i].flow.blocked = false
     if a.legs[i].raw { pump_raw(mut a, i, now) } else { pump_answer(mut a, i, now) }
 }
@@ -685,11 +692,19 @@ fn pump_answer(mut a: Agent, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll
     let gone = a.socks.slots[i].ended || a.socks.slots[i].broken
     let open_ended = a.legs[i].answer is .UntilClose && a.socks.slots[i].ended && left == 0
     if !a.legs[i].awaiting_head && (a.legs[i].answer is .Done || open_ended) {
-        a.legs[i].flow.finish(mut a.socks)
-        log_request(mut a, a.legs[i], now)
+        if !a.legs[i].flow.sent_end {
+            a.legs[i].flow.finish(mut a.socks)
+            log_request(mut a, a.legs[i], now)
+        }
         let idle = a.legs[i].asked is .Done && a.socks.backlog(i) == 0
+        if !idle && !gone {
+            if a.socks.slots[i].can_read && left == 0 { a.socks.touch(i) }
+            return
+        }
+        if !idle { a.legs[i].flow.reset(mut a.socks, .Cancelled) }
         if a.legs[i].keep_alive && idle && left == 0 && !gone && a.spares.len() < MAX_SPARES {
             let _ = a.streams.remove(a.legs[i].flow.stream)
+            a.legs[i].flow.shrink(mut a.pool)
             a.socks.rest(i)
             a.roles[i] = .Spare(now + SPARE_LIMIT)
             a.spares.push(i)
