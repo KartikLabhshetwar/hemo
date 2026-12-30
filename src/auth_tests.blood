@@ -1,0 +1,44 @@
+namespace shunt.auth
+
+fn claim() -> Claim {
+    Claim {
+        server_nonce: Vec.filled(32, 1),
+        client_nonce: Vec.filled(32, 2),
+        session: Vec.filled(16, 3),
+        kind: .Http,
+        port: 0,
+        name: "demo",
+    }
+}
+
+const TOKEN: str = "correct horse battery"
+
+test "a proof holds only for the exact claim and token it was made for" {
+    let proof = prove(TOKEN, claim())
+    assert verify(TOKEN, claim(), proof)
+    assert !verify("wrong horse battery!!", claim(), proof)
+    let nonce = claim()
+    nonce.server_nonce[31] = 9
+    assert !verify(TOKEN, nonce, proof)
+    let name = claim()
+    name.name = "other"
+    assert !verify(TOKEN, name, proof)
+    let kind = claim()
+    kind.kind = .Tcp
+    assert !verify(TOKEN, kind, proof)
+    let port = claim()
+    port.port = 1
+    assert !verify(TOKEN, port, proof)
+    let session = claim()
+    session.session[0] = 9
+    assert !verify(TOKEN, session, proof)
+}
+
+test "a client proof cannot be replayed as the relay's answer" {
+    let c = claim()
+    let proof = prove(TOKEN, c)
+    assert !verify_relay(TOKEN, c.server_nonce, c.client_nonce, "https://demo.example.com", proof)
+    let answer = prove_relay(TOKEN, c.server_nonce, c.client_nonce, "https://demo.example.com")
+    assert verify_relay(TOKEN, c.server_nonce, c.client_nonce, "https://demo.example.com", answer)
+    assert !verify_relay(TOKEN, c.server_nonce, c.client_nonce, "https://evil.example.com", answer)
+}

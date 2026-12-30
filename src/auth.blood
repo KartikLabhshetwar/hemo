@@ -1,0 +1,59 @@
+namespace shunt.auth
+
+pub const MIN_TOKEN: u64 = 16
+
+pub struct Claim {
+    pub server_nonce: Vec<u8>
+    pub client_nonce: Vec<u8>
+    pub session: Vec<u8>
+    pub kind: shunt.wire.Kind
+    pub port: u16
+    pub name: str
+}
+
+fn transcript(label: str, server_nonce: [u8], client_nonce: [u8]) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.with_capacity(256)
+    t.push_str(label)
+    t.push_byte(0)
+    t.push_bytes(server_nonce)
+    t.push_bytes(client_nonce)
+    t
+}
+
+fn claim_transcript(c: Claim) -> std.bytes.Bytes {
+    let t = transcript("shunt/1 client", c.server_nonce, c.client_nonce)
+    t.push_bytes(c.session)
+    t.push_byte(if c.kind == .Tcp { 1 } else { 0 })
+    t.push_u16_be(c.port)
+    t.push_byte(c.name.len().to_u8())
+    t.push_str(c.name)
+    t
+}
+
+fn relay_transcript(server_nonce: [u8], client_nonce: [u8], address: str) -> std.bytes.Bytes {
+    let t = transcript("shunt/1 relay", server_nonce, client_nonce)
+    t.push_str(address)
+    t
+}
+
+fn tag(token: str, message: [u8]) -> Vec<u8> {
+    let mac = std.crypto.hmac_sha256(token, message)
+    let view_mac: [u8] = mac
+    view_mac.to_vec()
+}
+
+/// Proves knowledge of the token for exactly this claim without sending the token.
+pub fn prove(token: str, c: Claim) -> Vec<u8> { tag(token, claim_transcript(c)) }
+
+pub fn verify(token: str, c: Claim, proof: [u8]) -> bool {
+    std.crypto.hmac_sha256_verify(token, claim_transcript(c), proof)
+}
+
+/// The relay's answer, so a client can tell its own relay from an impostor.
+pub fn prove_relay(token: str, server_nonce: [u8], client_nonce: [u8], address: str) -> Vec<u8> {
+    tag(token, relay_transcript(server_nonce, client_nonce, address))
+}
+
+pub fn verify_relay(token: str, server_nonce: [u8], client_nonce: [u8], address: str, proof: [u8]) -> bool {
+    std.crypto.hmac_sha256_verify(token, relay_transcript(server_nonce, client_nonce, address), proof)
+}
