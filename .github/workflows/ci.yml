@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["docs/**", "*.md"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_CPU: generic
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, runner: macos-15 }
+          - { name: linux-x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: windows-x64, runner: windows-2025, exe: .exe }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-dev musl-tools
+      - name: Install Blood
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install.ps1
+          ./install.ps1 -Version $env:BLOOD_VERSION
+          Remove-Item install.ps1
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - run: blood --version
+      - name: Test
+        run: blood test
+      - name: Build
+        run: |
+          mkdir dist
+          blood build -o "dist/hemo${{ matrix.exe }}" ${{ matrix.target && format('--target {0}', matrix.target) }}
+          ls -l dist
+      - name: Smoke test
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -u tests/smoke.py "dist/hemo${{ matrix.exe }}"
+      - name: Build for Intel Macs
+        if: runner.os == 'macOS'
+        run: |
+          mkdir intel
+          blood build -o intel/hemo --target macos-x64
+          tar czf hemo-macos-x64.tar.gz -C intel hemo -C .. LICENSE NOTICE
+      - name: Package
+        run: |
+          cp LICENSE NOTICE dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd dist && 7z a ../hemo-windows-x64.zip *)
+          else
+            tar czf "hemo-${{ matrix.name }}.tar.gz" -C dist hemo LICENSE NOTICE
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: hemo-*.*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: |
+          sha256sum hemo-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes hemo-* SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
