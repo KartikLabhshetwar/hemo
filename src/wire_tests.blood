@@ -1,0 +1,129 @@
+namespace shunt.wire
+
+fn draw_bytes(mut t: std.Tape, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(t.pick(256).to_u8()) }
+    out
+}
+
+fn draw_text(mut t: std.Tape, max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..t.pick(max + 1) { out.push_byte((t.pick(95) + 32).to_u8()) }
+    out.to_str() ?? ""
+}
+
+fn draw_stream(mut t: std.Tape) -> u32 { (t.pick(MAX_STREAM.to_u64()) + 1).to_u32() }
+
+fn draw_frame(mut t: std.Tape) -> Frame {
+    match t.pick(11) {
+        0 => .Hello(draw_bytes(mut t, NONCE_LEN))
+        1 => .Bind {
+            nonce: draw_bytes(mut t, NONCE_LEN),
+            session: draw_bytes(mut t, SESSION_LEN),
+            proof: draw_bytes(mut t, PROOF_LEN),
+            kind: KINDS[t.pick(KINDS.len())],
+            port: t.pick(65536).to_u16(),
+            name: draw_text(mut t, MAX_NAME),
+        }
+        2 => .Ready { proof: draw_bytes(mut t, PROOF_LEN), address: draw_text(mut t, MAX_ADDRESS) }
+        3 => .Reject { reason: REASONS[t.pick(REASONS.len())], message: draw_text(mut t, MAX_MESSAGE) }
+        4 => .Open(draw_stream(mut t))
+        5 => {
+            let n = t.pick(64) + 1
+            .Data { stream: draw_stream(mut t), bytes: draw_bytes(mut t, n) }
+        }
+        6 => .End(draw_stream(mut t))
+        7 => .Reset { stream: draw_stream(mut t), code: RESETS[t.pick(RESETS.len())] }
+        8 => .Window { stream: draw_stream(mut t), credit: (t.pick(0xffff_ffff) + 1).to_u32() }
+        9 => .Ping(t.draw<u64>())
+        _ => .Pong(t.draw<u64>())
+    }
+}
+
+fn read_all(rx: [u8]) -> Vec<Frame> fails { BadFrame } {
+    let out: Vec<Frame> = []
+    let at: u64 = 0
+    while read_header(rx[at..])? is .Some(h) {
+        let body = at + HEADER_LEN
+        if rx.len() - body < h.len { break }
+        out.push(decode(h, rx[body..body + h.len])?)
+        at = body + h.len
+    }
+    out
+}
+
+test "every frame sequence survives encode then decode" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let sent: Vec<Frame> = []
+        let tx = std.bytes.Bytes.new()
+        for _ in 0..t.pick(6) + 1 {
+            let f = draw_frame(mut t)
+            push(mut tx, f)
+            sent.push(move f)
+        }
+        let got = read_all(tx.view_of()) ?? []
+        got == sent
+    }
+}
+
+test "a truncated frame is never reported whole" {
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let tx = std.bytes.Bytes.new()
+        push(mut tx, draw_frame(mut t))
+        let cut = t.pick(tx.len())
+        let got = read_all(tx.view_of()[0..cut]) ?? [.Ping(0)]
+        got.len() == 0
+    }
+}
+
+test "arbitrary bytes either decode to a frame that encodes back or are refused" {
+    verify.property(seed: 13, trials: 2000) { mut t =>
+        let raw: Vec<u8> = draw_bytes(mut t, HEADER_LEN)
+        if t.pick(4) > 0 {
+            raw[0] = (t.pick(13)).to_u8()
+            raw[1] = 0
+            raw[2] = 0
+            raw[3] = t.pick(140).to_u8()
+        }
+        let h = try { read_header(raw)? } catch { BadFrame {} => .None }
+        let .Some(head) = h else { return true }
+        let body = draw_bytes(mut t, head.len)
+        let decoded: Option<Frame> = try { .Some(decode(head, body)?) } catch { BadFrame {} => .None }
+        let .Some(frame) = decoded else { return true }
+        let back = std.bytes.Bytes.new()
+        push(mut back, frame)
+        raw.append_copy(body)
+        back.view_of().eq(raw)
+    }
+}
+
+fn refused(tag: u8, flags: u8, len: u16, stream: u32) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(tag)
+    b.push_byte(flags)
+    b.push_u16_be(len)
+    b.push_u32_be(stream)
+    (try read_header(b)) is .Err(_)
+}
+
+test "headers outside the format are refused before any payload is read" {
+    assert refused(0, 0, 0, 0)
+    assert refused(12, 0, 0, 0)
+    assert refused(T_DATA, 1, 5, 1)
+    assert refused(T_DATA, 0, 0, 1)
+    assert refused(T_DATA, 0, 32769, 1)
+    assert refused(T_DATA, 0, 5, 0)
+    assert refused(T_DATA, 0, 5, 0x8000_0000)
+    assert refused(T_PING, 0, 8, 7)
+    assert refused(T_WINDOW, 0, 3, 7)
+    assert !refused(T_DATA, 0, 32768, 1)
+}
+
+test "the preface is read whole and a stranger is refused at once" {
+    let b = std.bytes.Bytes.new()
+    push_preface(mut b)
+    assert read_preface(b)? is .Some(v) && v == VERSION
+    assert read_preface(b.view_of()[0..5])? is .None
+    assert (try read_preface(b"GET / HTTP/1.1")) is .Err(_)
+    assert (try read_preface(b"SHX")) is .Err(_)
+}

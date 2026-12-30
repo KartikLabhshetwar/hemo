@@ -1,0 +1,268 @@
+namespace shunt.wire
+
+pub const MAGIC: [u8; 6] = b"SHUNT\n"
+pub const VERSION: u16 = 1
+pub const PREFACE_LEN: u64 = 8
+pub const HEADER_LEN: u64 = 8
+pub const MAX_PAYLOAD: u64 = 32768
+pub const MAX_CONTROL_PAYLOAD: u64 = 512
+pub const MAX_STREAM: u32 = 0x7fff_ffff
+pub const NONCE_LEN: u64 = 32
+pub const PROOF_LEN: u64 = 32
+pub const SESSION_LEN: u64 = 16
+pub const MAX_NAME: u64 = 63
+pub const MAX_ADDRESS: u64 = 300
+pub const MAX_MESSAGE: u64 = 200
+pub const WINDOW: u64 = 262144
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Http
+    Tcp
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Version
+    Auth
+    NameTaken
+    NameInvalid
+    PortUnavailable
+    KindDisabled
+    Full
+    Protocol
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResetCode {
+    Cancelled
+    Refused
+    Unreachable
+    BadMessage
+    Timeout
+}
+
+@derive(Eq, Show)
+pub enum Frame {
+    Hello { nonce: Vec<u8> }
+    Bind { nonce: Vec<u8>, session: Vec<u8>, proof: Vec<u8>, kind: Kind, port: u16, name: str }
+    Ready { proof: Vec<u8>, address: str }
+    Reject { reason: Reason, message: str }
+    Open { stream: u32 }
+    Data { stream: u32, bytes: Vec<u8> }
+    End { stream: u32 }
+    Reset { stream: u32, code: ResetCode }
+    Window { stream: u32, credit: u32 }
+    Ping { token: u64 }
+    Pong { token: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadFrame {}
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub tag: u8
+    pub len: u64
+    pub stream: u32
+}
+
+const T_HELLO: u8 = 1
+const T_BIND: u8 = 2
+const T_READY: u8 = 3
+const T_REJECT: u8 = 4
+const T_OPEN: u8 = 5
+pub const T_DATA: u8 = 6
+const T_END: u8 = 7
+const T_RESET: u8 = 8
+const T_WINDOW: u8 = 9
+const T_PING: u8 = 10
+const T_PONG: u8 = 11
+
+const KINDS: [Kind; 2] = [.Http, .Tcp]
+const REASONS: [Reason; 8] = [.Version, .Auth, .NameTaken, .NameInvalid, .PortUnavailable, .KindDisabled, .Full, .Protocol]
+const RESETS: [ResetCode; 5] = [.Cancelled, .Refused, .Unreachable, .BadMessage, .Timeout]
+
+fn kind_byte(k: Kind) -> u8 {
+    match k {
+        .Http => 0
+        .Tcp => 1
+    }
+}
+
+fn reason_byte(r: Reason) -> u8 {
+    match r {
+        .Version => 0
+        .Auth => 1
+        .NameTaken => 2
+        .NameInvalid => 3
+        .PortUnavailable => 4
+        .KindDisabled => 5
+        .Full => 6
+        .Protocol => 7
+    }
+}
+
+fn reset_byte(c: ResetCode) -> u8 {
+    match c {
+        .Cancelled => 0
+        .Refused => 1
+        .Unreachable => 2
+        .BadMessage => 3
+        .Timeout => 4
+    }
+}
+
+pub fn push_preface(mut out: std.bytes.Bytes) {
+    out.push_bytes(MAGIC)
+    out.push_u16_be(VERSION)
+}
+
+/// The peer's protocol version, or `None` until the whole preface has arrived.
+pub fn read_preface(rx: [u8]) -> Option<u16> fails { BadFrame } {
+    let seen = std.num.min(rx.len(), MAGIC.len())
+    for i in 0..seen {
+        if rx[i] != MAGIC[i] { fail BadFrame {} }
+    }
+    if rx.len() < PREFACE_LEN { return .None }
+    .Some(std.bytes.load_u16_be(rx, 6))
+}
+
+pub fn push_header(mut out: std.bytes.Bytes, tag: u8, len: u64, stream: u32) {
+    out.push_byte(tag)
+    out.push_byte(0)
+    out.push_u16_be(len.to_u16())
+    out.push_u32_be(stream)
+}
+
+pub fn push_data(mut out: std.bytes.Bytes, stream: u32, bytes: [u8]) {
+    push_header(mut out, T_DATA, bytes.len(), stream)
+    out.push_bytes(bytes)
+}
+
+pub fn push(mut out: std.bytes.Bytes, frame: Frame) {
+    match frame {
+        .Hello { nonce } => {
+            push_header(mut out, T_HELLO, nonce.len(), 0)
+            out.push_bytes(nonce)
+        }
+        .Bind { nonce, session, proof, kind, port, name } => {
+            push_header(mut out, T_BIND, NONCE_LEN + SESSION_LEN + PROOF_LEN + 3 + name.len(), 0)
+            out.push_bytes(nonce)
+            out.push_bytes(session)
+            out.push_bytes(proof)
+            out.push_byte(kind_byte(kind))
+            out.push_u16_be(port)
+            out.push_str(name)
+        }
+        .Ready { proof, address } => {
+            push_header(mut out, T_READY, PROOF_LEN + address.len(), 0)
+            out.push_bytes(proof)
+            out.push_str(address)
+        }
+        .Reject { reason, message } => {
+            push_header(mut out, T_REJECT, 1 + message.len(), 0)
+            out.push_byte(reason_byte(reason))
+            out.push_str(message)
+        }
+        .Open { stream } => push_header(mut out, T_OPEN, 0, stream)
+        .Data { stream, bytes } => push_data(mut out, stream, bytes)
+        .End { stream } => push_header(mut out, T_END, 0, stream)
+        .Reset { stream, code } => {
+            push_header(mut out, T_RESET, 1, stream)
+            out.push_byte(reset_byte(code))
+        }
+        .Window { stream, credit } => {
+            push_header(mut out, T_WINDOW, 4, stream)
+            out.push_u32_be(credit)
+        }
+        .Ping { token } => {
+            push_header(mut out, T_PING, 8, 0)
+            out.push_u64_be(token)
+        }
+        .Pong { token } => {
+            push_header(mut out, T_PONG, 8, 0)
+            out.push_u64_be(token)
+        }
+    }
+}
+
+fn length_ok(tag: u8, len: u64) -> bool {
+    match tag {
+        1 => len == NONCE_LEN
+        2 => len >= NONCE_LEN + SESSION_LEN + PROOF_LEN + 3 && len <= NONCE_LEN + SESSION_LEN + PROOF_LEN + 3 + MAX_NAME
+        3 => len >= PROOF_LEN && len <= PROOF_LEN + MAX_ADDRESS
+        4 => len >= 1 && len <= 1 + MAX_MESSAGE
+        5 | 7 => len == 0
+        6 => len >= 1 && len <= MAX_PAYLOAD
+        8 => len == 1
+        9 => len == 4
+        10 | 11 => len == 8
+        _ => false
+    }
+}
+
+fn stream_ok(tag: u8, stream: u32) -> bool {
+    match tag {
+        5 | 6 | 7 | 8 | 9 => stream >= 1 && stream <= MAX_STREAM
+        _ => stream == 0
+    }
+}
+
+/// The validated header of the next frame, or `None` until its eight bytes have arrived.
+pub fn read_header(rx: [u8]) -> Option<Header> fails { BadFrame } {
+    if rx.len() < HEADER_LEN { return .None }
+    let tag = rx[0]
+    let len = std.bytes.load_u16_be(rx, 2).to_u64()
+    let stream = std.bytes.load_u32_be(rx, 4)
+    if rx[1] != 0 || !length_ok(tag, len) || !stream_ok(tag, stream) { fail BadFrame {} }
+    .Some(Header { tag, len, stream })
+}
+
+fn pick<T: std.Copy>(table: [T], i: u8) -> T fails { BadFrame } {
+    let at = i.to_u64()
+    if at >= table.len() { fail BadFrame {} }
+    table[at]
+}
+
+fn text_of(bytes: [u8]) -> str fails { BadFrame } {
+    for b in bytes {
+        if b < ' ' || b > '~' { fail BadFrame {} }
+    }
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail BadFrame {} }
+}
+
+/// Decodes a payload whose header `read_header` already accepted.
+pub fn decode(h: Header, body: [u8]) -> Frame fails { BadFrame } {
+    if body.len() != h.len { fail BadFrame {} }
+    match h.tag {
+        1 => .Hello(body.to_vec())
+        2 => {
+            let at_session = NONCE_LEN
+            let at_proof = at_session + SESSION_LEN
+            let at_kind = at_proof + PROOF_LEN
+            .Bind {
+                nonce: body[0..at_session].to_vec(),
+                session: body[at_session..at_proof].to_vec(),
+                proof: body[at_proof..at_kind].to_vec(),
+                kind: pick<Kind>(KINDS, body[at_kind])?,
+                port: std.bytes.load_u16_be(body, at_kind + 1),
+                name: text_of(body[at_kind + 3..])?,
+            }
+        }
+        3 => .Ready { proof: body[0..PROOF_LEN].to_vec(), address: text_of(body[PROOF_LEN..])? }
+        4 => .Reject { reason: pick<Reason>(REASONS, body[0])?, message: text_of(body[1..])? }
+        5 => .Open(h.stream)
+        6 => .Data { stream: h.stream, bytes: body.to_vec() }
+        7 => .End(h.stream)
+        8 => .Reset { stream: h.stream, code: pick<ResetCode>(RESETS, body[0])? }
+        9 => {
+            let credit = std.bytes.load_u32_be(body, 0)
+            if credit == 0 { fail BadFrame {} }
+            .Window { stream: h.stream, credit }
+        }
+        10 => .Ping(std.bytes.load_u64_be(body, 0))
+        11 => .Pong(std.bytes.load_u64_be(body, 0))
+        _ => fail BadFrame {}
+    }
+}
