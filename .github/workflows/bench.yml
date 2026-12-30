@@ -1,0 +1,49 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        default: "5"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  FRP: "0.73.0"
+  BORE: "0.6.0"
+  CHISEL: "1.13.1"
+  OHA: "1.17.0"
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood and nginx
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" | sh -s -- --version "$BLOOD_VERSION"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-dev musl-tools nginx-light "linux-modules-extra-$(uname -r)"
+          sudo systemctl disable --now nginx
+          sudo modprobe sch_netem
+      - name: Collect the tunnels
+        run: |
+          mkdir bin
+          BLOOD_CPU=generic ~/.blood/bin/blood build -o bin/hemo --target x86_64-unknown-linux-musl
+          get() { curl -fsSL "https://github.com/$1/releases/download/v$2/$3"; }
+          get fatedier/frp "$FRP" "frp_${FRP}_linux_amd64.tar.gz" | tar xz -C bin --strip-components 1 --wildcards '*/frps' '*/frpc'
+          get ekzhang/bore "$BORE" "bore-v$BORE-x86_64-unknown-linux-musl.tar.gz" | tar xz -C bin
+          get jpillora/chisel "$CHISEL" "chisel_${CHISEL}_linux_amd64.gz" | gunzip > bin/chisel
+          get hatoo/oha "$OHA" oha-linux-amd64 > bin/oha
+          chmod +x bin/*
+          ls -l bin
+          lscpu | grep -E "Model name|^CPU\(s\)"
+      - name: Measure
+        run: sudo python3 bench/run.py --bin bin --rounds "${{ inputs.rounds }}" --json results.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: results
+          path: results.json
