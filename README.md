@@ -42,11 +42,11 @@ Open a tunnel in a second terminal, then visit `http://demo.localhost:8080`.
 hemo http 3000 --subdomain demo --token <token>
 ```
 
-To give it a real domain and HTTPS, follow [Host a relay](site/content/docs/self-host.mdx).
+To give it a real domain and HTTPS, follow [Host a relay](https://hemo.kartik-labhshetwar.workers.dev/docs/self-host).
 
 ## Before you rely on it
 
-The link between the client and the relay is authenticated but **not encrypted**, and Blood itself is new and unaudited. [Security](site/content/docs/security.mdx) explains what that means and how to run the link through SSH or WireGuard.
+The link between the client and the relay is authenticated but **not encrypted**, and Blood itself is new and unaudited. [Security](https://hemo.kartik-labhshetwar.workers.dev/docs/security) explains what that means and how to run the link through SSH or WireGuard.
 
 ## Speed
 
@@ -60,11 +60,11 @@ Medians of 5 runs on one 2-CPU Linux machine, with 60 ms of simulated network de
 | Requests/s, no delay, 64 connections | 24,640 | 16,000 | 33,210 | 23,940 |
 | Memory, relay and client | 3.2 MB | 55.5 MB | 4.2 MB | 47.3 MB |
 
-frp and chisel encrypt their link, hemo and bore do not. [Benchmarks](site/content/docs/benchmarks.mdx) has the ranges, the method and the caveats.
+frp and chisel encrypt their link, hemo and bore do not. [Benchmarks](https://hemo.kartik-labhshetwar.workers.dev/docs/benchmarks) has the ranges, the method and the caveats.
 
 ## Documentation
 
-The docs are in [`site/content/docs`](site/content/docs/index.mdx), and `site` builds them into a website. To work on hemo, read [CONTRIBUTING.md](CONTRIBUTING.md).
+Read the docs at [hemo.kartik-labhshetwar.workers.dev](https://hemo.kartik-labhshetwar.workers.dev/docs). Their source is in [`site/content/docs`](site/content/docs). To work on hemo, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

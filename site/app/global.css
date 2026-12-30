@@ -1,12 +1,9 @@
 @import 'tailwindcss';
 @import 'fumadocs-ui/css/neutral.css';
 @import 'fumadocs-ui/css/preset.css';
+@import '../styles/theme.css';
 
 @theme {
-  --font-sans: var(--font-schibsted), system-ui, sans-serif;
-  --font-display: var(--font-schibsted), system-ui, sans-serif;
-  --font-mono: var(--font-martian), ui-monospace, monospace;
-
   --color-artery: #c4122f;
   --color-vein: #34507f;
 

@@ -1,6 +1,7 @@
 import { createGetUrl } from 'fumadocs-core/source';
 
 export const appName = 'hemo';
+export const siteUrl = 'https://hemo.kartik-labhshetwar.workers.dev';
 export const docsRoute = '/docs';
 export const docsImageRoute = '/og/docs';
 

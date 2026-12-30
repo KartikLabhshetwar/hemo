@@ -52,7 +52,7 @@ pnpm install
 pnpm dev
 ```
 
-`pnpm build` writes a static website to `site/out`. Set `SITE_URL` to its public address, so that link previews work. `site/package.blood` looks odd, but it keeps `blood` from reading `node_modules`.
+`pnpm build` writes a static website to `site/out`, and `npx wrangler deploy` publishes it to [Cloudflare](https://hemo.kartik-labhshetwar.workers.dev). To host it elsewhere, change `siteUrl` in `site/lib/shared.ts`, so that link previews work. `site/package.blood` looks odd, but it keeps `blood` from reading `node_modules`.
 
 ## Run the benchmark
 
