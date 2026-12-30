@@ -4,5 +4,6 @@ Package {
     entry: "hemo.main"
     toolchain: "0.0.28"
     caps: [.Clock, .Env, .Net, .Random, .Stdio]
+    ffi: Ffi {}
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

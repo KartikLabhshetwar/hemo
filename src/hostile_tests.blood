@@ -37,7 +37,7 @@ fn hostile_frame(mut t: std.Tape, mut out: std.bytes.Bytes) {
     }
 }
 
-fn greet(mut w: World) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn greet(mut w: World) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let c = visit(mut w, CONTROL, b"HEMO\r\n\x00\x01")?
     let hello = hemo.wire.HEADER_LEN + hemo.wire.NONCE_LEN
     if !wait_for(mut w, SECOND, { w => w.outside.slots[c].rx.len() >= hello })? { return .None }
@@ -52,7 +52,7 @@ fn greet(mut w: World) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys
     if wait_for(mut w, SECOND, { w => w.relay.tunnel_count() == 1 })? { .Some(c) } else { .None }
 }
 
-fn survives(mut t: std.Tape) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
+fn survives(mut t: std.Tape) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, hemo.socks.Peers } fails { std.sys.IoError } {
     let w = build(CONTROL, 5 * MS)?
     defer w.close()
     let .Some(client) = greet(mut w)? else { return false }
@@ -80,7 +80,7 @@ fn survives(mut t: std.Tape) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.
 }
 
 test "a relay outlives a hostile client and hostile visitors" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, Stranger } {
         verify.property(seed: 11, trials: 1000) { mut t => survives(mut t) ?? false }
     }
 }
