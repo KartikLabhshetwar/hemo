@@ -42,3 +42,13 @@ test "a client proof cannot be replayed as the relay's answer" {
     assert verify_relay(TOKEN, c.server_nonce, c.client_nonce, "https://demo.example.com", answer)
     assert !verify_relay(TOKEN, c.server_nonce, c.client_nonce, "https://evil.example.com", answer)
 }
+
+test "only the exact login opens a tunnel with a password" {
+    let login = "ann:open:sesame"
+    assert admits(login, "Basic ${std.enc.base64_str(login, .Standard)}")
+    assert admits(login, "bAsIc  ${std.enc.base64_str(login, .Standard)}")
+    for other in ["ann:open:sesam", "ann:open:sesame!", "Ann:open:sesame", "", ":"] {
+        assert !admits(login, "Basic ${std.enc.base64_str(other, .Standard)}")
+    }
+    for value in ["", "Basic", "Basic ", "Basic !!!!", "Bearer ${std.enc.base64_str(login, .Standard)}", "ann:open:sesame"] { assert !admits(login, value) }
+}

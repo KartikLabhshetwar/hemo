@@ -18,6 +18,7 @@ pub struct Flow {
     pub budget: u64
     pub size: u64
     pub owed: u64
+    pub added: u64
     pub since_growth: u64
     pub sent_end: bool
     pub got_end: bool
@@ -32,6 +33,7 @@ pub fn Flow.new(link: u64, stream: u32) -> Flow {
         budget: hemo.wire.WINDOW,
         size: hemo.wire.WINDOW,
         owed: 0,
+        added: 0,
         since_growth: 0,
         sent_end: false,
         got_end: false,
@@ -90,11 +92,19 @@ pub fn Flow.receive(mut f: Flow, n: u64) fails { hemo.wire.BadFrame } {
     f.budget -= n
 }
 
+/// Notes that `got` bytes from the peer became `now` bytes on their way out, so that it still gets exact credit.
+pub fn Flow.resized(mut f: Flow, got: u64, now: u64) {
+    f.added += now.saturating_sub(got)
+    f.owed += got.saturating_sub(now)
+}
+
 /// Returns credit for `n` bytes that have left this process, and doubles the window of a reader that keeps up while `pool` lasts.
 pub fn Flow.consumed(mut f: Flow, mut s: hemo.socks.Socks, n: u64, keeps_up: bool, mut pool: u64) {
     if f.is_quiet() { return }
-    f.owed += n
-    f.since_growth += n
+    let own = std.num.min(n, f.added)
+    f.added -= own
+    f.owed += n - own
+    f.since_growth += n - own
     if f.owed < CREDIT_STEP || f.got_end { return }
     if keeps_up && f.since_growth >= f.size / 2 && f.size < hemo.wire.MAX_WINDOW && pool >= f.size {
         pool -= f.size

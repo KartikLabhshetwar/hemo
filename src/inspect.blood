@@ -183,7 +183,7 @@ pub fn Log.reply(l: Log, bytes: [u8], end: u64, port: u16, address: str, local: 
         }))
     }
     if method == "POST" && target.starts_with("/api/replay/") {
-        if !hemo.http1.has_field(bytes, end, "x-hemo") { return .Refuse { status: 403, why: "send the header X-Hemo: 1 to replay" } }
+        if hemo.http1.field(bytes, end, "x-hemo") is .None { return .Refuse { status: 403, why: "send the header X-Hemo: 1 to replay" } }
         return .Replay(std.num.parse_u64(target["/api/replay/".len()..]) ?? 0)
     }
     .Refuse { status: 404, why: "no such page" }

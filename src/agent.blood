@@ -23,6 +23,8 @@ pub struct Config {
     pub local_port: u16
     pub name: str = ""
     pub remote_port: u16 = 0
+    pub host_header: str = ""
+    pub login: str = ""
     pub inspect_port: u16 = 0
 }
 
@@ -254,7 +256,7 @@ fn answer_browser(mut a: Agent, i: u64, end: u64, now: u64) needs { std.sys.Net,
 fn has_link(a: Agent) -> bool { !(a.state is .Stopped | .Waiting { .. }) }
 
 /// Where the client sends what it receives, as `HOST:PORT`.
-fn Config.local(c: Config) -> str {
+pub fn Config.local(c: Config) -> str {
     if c.local_host.contains(":") { "[${c.local_host}]:${c.local_port}" } else { "${c.local_host}:${c.local_port}" }
 }
 
@@ -472,7 +474,8 @@ fn on_ready(mut a: Agent, proof: [u8], address: str, now: u64) needs { std.sys.N
     a.was_live = true
     a.failures = 0
     a.pinged_at = now
-    a.notices.push("$address -> ${a.config.local()}")
+    let lock = if a.config.login.len() > 0 { ", with a password" } else { "" }
+    a.notices.push("$address -> ${a.config.local()}$lock")
 }
 
 /// Remembers the assigned name or port so a reconnect asks for the same one.
@@ -530,16 +533,41 @@ fn printable(bytes: [u8]) -> str {
     out.to_str() ?? ""
 }
 
+/// The request `first` as the service should see it: under its own host name, and without the tunnel's password.
+fn dress(c: Config, first: [u8], h: hemo.http1.RequestHead) -> std.bytes.Bytes fails { hemo.http1.BadMessage } {
+    if c.host_header.len() == 0 && c.login.len() == 0 {
+        let same = std.bytes.Bytes.new()
+        same.push_bytes(first)
+        return same
+    }
+    let put = if c.host_header.len() > 0 { "Host: ${c.host_header}\r\n" } else { "" }
+    let out = hemo.http1.rewrite(first, h.end, put, { name => (put.len() > 0 && hemo.http1.named(name, "host")) || (c.login.len() > 0 && hemo.http1.named(name, "authorization")) })?
+    out.push_bytes(first[h.end..])
+    out
+}
+
+/// Whether this request may pass; the owner's own replays always may.
+fn may_enter(c: Config, stream: u32, first: [u8], h: hemo.http1.RequestHead) -> bool {
+    if c.login.len() == 0 || stream == 0 { return true }
+    let .Some(v) = hemo.http1.field(first, h.end, "authorization") else { return false }
+    hemo.auth.admits(c.login, first[v.from..v.to])
+}
+
 /// Attaches a local connection to `stream`, opening with `first`: a request head, or a whole request on the quiet stream 0.
 fn start_leg(mut a: Agent, stream: u32, first: [u8], now: u64) needs { std.sys.Net, std.sys.Poll } {
     let leg = blank_leg(now)
     leg.flow = if stream == 0 { hemo.flow.Flow.quiet() } else { hemo.flow.Flow.new(a.link, stream) }
     leg.raw = a.config.kind == .Tcp
+    let opening = std.bytes.Bytes.new()
     if !leg.raw {
         let parsed: Option<hemo.http1.RequestHead> = try {
             let scanned: u64 = 0
             match hemo.http1.head_end(first, mut scanned)? {
-                .Some(end) if end == first.len() || stream == 0 => .Some(hemo.http1.parse_request(first, end)?)
+                .Some(end) if end == first.len() || stream == 0 => {
+                    let h = hemo.http1.parse_request(first, end)?
+                    opening = dress(a.config, first, h)?
+                    .Some(h)
+                }
                 _ => .None
             }
         } catch { hemo.http1.BadMessage { .. } => .None }
@@ -558,8 +586,15 @@ fn start_leg(mut a: Agent, stream: u32, first: [u8], now: u64) needs { std.sys.N
         let target = printable(first[h.target.from..h.target.to])
         leg.line = "$method $target"
         leg.flow.budget -= first.len()
+        leg.flow.resized(first.len(), opening.len())
         leg.shown = a.log.begin(method, target, stream == 0, now)
-        a.log.sent(leg.shown, first, leg.asked is .Done && !h.upgrade)
+        let welcome = may_enter(a.config, stream, first, h)
+        a.log.sent(leg.shown, opening, welcome && leg.asked is .Done && !h.upgrade)
+        if !welcome {
+            answer_for(mut a, mut leg, 401, "this tunnel needs a password", now)
+            let _ = a.streams.remove(stream)
+            return
+        }
         while !h.upgrade && (try a.spares.pop()).ok() is .Some(i) {
             a.socks.fill(i, 1)
             if a.socks.slots[i].ended || a.socks.slots[i].broken || a.socks.slots[i].rx.len() > 0 {
@@ -568,8 +603,8 @@ fn start_leg(mut a: Agent, stream: u32, first: [u8], now: u64) needs { std.sys.N
             }
             leg.connected = true
             let safe = first[0..h.method.to].eq(b"GET") || h.is_head
-            if safe && h.body is .Done { leg.again.push_bytes(first) }
-            seat(mut a, i, move leg, first)
+            if safe && h.body is .Done { leg.again.push_bytes(opening) }
+            seat(mut a, i, move leg, opening)
             return
         }
     }
@@ -577,7 +612,7 @@ fn start_leg(mut a: Agent, stream: u32, first: [u8], now: u64) needs { std.sys.N
         report_unreachable(mut a, mut leg, now)
         return
     }
-    seat(mut a, i, move leg, first)
+    seat(mut a, i, move leg, opening)
 }
 
 fn seat(mut a: Agent, i: u64, move leg: Leg, pending: [u8]) {
@@ -595,7 +630,7 @@ fn report_unreachable(mut a: Agent, mut leg: Leg, now: u64) {
     let _ = a.streams.remove(leg.flow.stream)
 }
 
-/// Answers a request in place of the local service.
+/// Answers a request in place of the local service, and turns away the rest of an upload.
 fn answer_for(mut a: Agent, mut leg: Leg, status: u16, text: str, now: u64) {
     let page = std.bytes.Bytes.new()
     let body = "hemo: $text\n"
@@ -605,6 +640,7 @@ fn answer_for(mut a: Agent, mut leg: Leg, status: u16, text: str, now: u64) {
     leg.flow.send(mut a.socks, page.view_of()[0..split])
     if !leg.to_head { leg.flow.send(mut a.socks, page.view_of()[split..]) }
     leg.flow.finish(mut a.socks)
+    if !(leg.asked is .Done) { leg.flow.reset(mut a.socks, .Cancelled) }
     leg.status = status
     log_request(mut a, leg, now)
 }

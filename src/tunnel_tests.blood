@@ -173,6 +173,10 @@ fn answer(mut w: World, i: u64) {
                 w.origin.slots[i].tx.push_str("HTTP/1.1 200 OK\r\n$framing\r\n\r\n")
                 w.peers[i].mode = .Echo
             }
+            "/head" => {
+                let text = std.bytes.to_str(bytes[0..end]) ?? ""
+                w.origin.slots[i].tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${text.len()}\r\n\r\n$text")
+            }
             "/hold" => w.peers[i].mode = .Hold
             "/upgrade" => {
                 w.origin.slots[i].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
@@ -521,6 +525,68 @@ test "the inspector lists a request with a body and replays it to the local serv
         assert again[std.bytes.find(again, 0, again.len(), b"\"request\"")..] == first[std.bytes.find(first, 0, first.len(), b"\"request\"")..]
         assert inspect(mut w, "POST /api/replay/9", 4040)?.starts_with("HTTP/1.1 409 ")
         assert live(w, 0)
+    }
+}
+
+test "a tunnel with a password lets nobody else through to the service" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = build(CONTROL, 5 * MS)?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        config.login = "ann:open sesame"
+        config.inspect_port = 4040
+        let _ = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+        let refused = ask(mut w, "/head", "demo")?
+        assert refused.starts_with("HTTP/1.1 401 ") && refused.contains("\r\nWWW-Authenticate: Basic ")
+        let port = w.relay.http_port()
+        let upgrade = visit(mut w, port, "GET /upgrade HTTP/1.1\r\nHost: demo.tunnel.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")?
+        let upload = visit(mut w, port, "POST /early HTTP/1.1\r\nHost: demo.tunnel.test\r\nContent-Length: 9000000\r\n\r\nfirst")?
+        assert wait_for(mut w, 5 * SECOND, { w => w.outside.slots[upgrade].ended && w.outside.slots[upload].ended })?
+        assert heard(w, upgrade).starts_with("HTTP/1.1 401 ") && heard(w, upload).starts_with("HTTP/1.1 401 ")
+        assert w.peers.len() == 0
+        assert inspect(mut w, "POST /api/replay/1", 4040)?.starts_with("HTTP/1.1 409 ")
+
+        let pass = std.enc.base64_str("ann:open sesame", .Standard)
+        let v = visit(mut w, port, "GET /head HTTP/1.1\r\nHost: demo.tunnel.test\r\nAuthorization: Basic $pass\r\n\r\n")?
+        assert wait_for(mut w, 5 * SECOND, { w => heard(w, v).ends_with("\r\n\r\n") && heard(w, v).contains("GET /head ") })?
+        assert heard(w, v).starts_with("HTTP/1.1 200 ") && !heard(w, v).contains(pass)
+        assert !inspect(mut w, "GET /api/requests/4", 4040)?.contains(pass)
+        assert inspect(mut w, "POST /api/replay/4", 4040)?.ends_with("{\"id\":5}")
+        assert !wait_for(mut w, SECOND, { _ => false })?
+        assert inspect(mut w, "GET /api/requests/5", 4040)?.contains("\"status\":200")
+    }
+}
+
+test "a service can be given the host name that it expects" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        let w = build(CONTROL, 5 * MS)?
+        defer w.close()
+        let config = agent_config(w, "demo")
+        config.host_header = "app.test"
+        let _ = join(mut w, move config)?
+        assert wait_for(mut w, 5 * SECOND, { w => live(w, 0) })?
+        assert ask(mut w, "/", "demo")?.ends_with("/ on app.test")
+        assert ask(mut w, "/", "other")?.starts_with("HTTP/1.1 404 ")
+    }
+}
+
+test "a rewritten head never earns the relay more credit than it spent" {
+    provide { std.sys.Host } {
+        let s = hemo.socks.Socks.open()?
+        defer s.shutdown()
+        let link = s.listen(std.sys.SocketAddr.localhost(0))?
+        let pool = hemo.flow.GROWTH_POOL
+        for got in [100u64, 900] {
+            let now = 1000 - got
+            let f = hemo.flow.Flow.new(link, 1)
+            f.receive(got)?
+            f.resized(got, now)
+            f.consumed(mut s, now, false, mut pool)
+            f.receive(hemo.flow.CREDIT_STEP)?
+            f.consumed(mut s, hemo.flow.CREDIT_STEP, false, mut pool)
+            assert f.budget + f.owed == hemo.wire.WINDOW
+        }
     }
 }
 
