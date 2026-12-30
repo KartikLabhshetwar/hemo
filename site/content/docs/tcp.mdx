@@ -1,0 +1,18 @@
+---
+title: TCP services
+description: Put any local TCP port on a public port of the relay.
+---
+
+```sh
+hemo tcp 22
+```
+
+The client prints an address such as `tcp://tunnel.example.com:20431`. Everything a visitor sends there reaches port 22 on your machine, and the other way round.
+
+Ask for a fixed port with `--remote-port 20022`. It must be inside the range the relay allows, which is 20000 to 20999 unless you start it with `--tcp-ports`.
+
+The relay accepts these connections itself, without Caddy, so its firewall must let the ports through. hemo adds no encryption and no password. Expose only services that have their own, such as SSH.
+
+## Idle connections
+
+The relay does not close an idle TCP connection. It cannot notice a visitor who vanished without closing, either. If your protocol has a keepalive option, turn it on.

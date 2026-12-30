@@ -1,0 +1,36 @@
+---
+title: Troubleshooting
+description: What hemo's messages mean and what to do about them.
+---
+
+## Pages from the relay
+
+These pages start with `hemo:`. Anything else comes from your own service or from the proxy.
+
+| Status | Meaning | What to do |
+| --- | --- | --- |
+| 404 | No client holds this name | Check that `hemo http` is running and compare the names |
+| 408 | The visitor stopped sending | Usually a bad connection on the visitor's side |
+| 502 | Nothing answered on the local port, or it did not answer in HTTP | Check that your service is running on the port you gave |
+| 503 | Too many requests are open in this tunnel | Raise `--max-streams` on the relay |
+| 504 | Your service stopped reading an upload for 60 seconds | Check whether it hangs |
+
+## The client says that the token is wrong
+
+Compare `HEMO_TOKEN` on both sides. The client does not retry after this error.
+
+## The client says that the name is in use
+
+Another client holds the name, or one did in the last 120 seconds. Wait, or choose another name.
+
+## The client cannot reach the relay
+
+Check that the firewall lets port 7835 through, and that `relay.example.com` points straight at the server. A record behind Cloudflare's proxy does not work, because the link is not HTTP.
+
+## Links in my app point to http
+
+Your service sees plain HTTP. Caddy sets `X-Forwarded-Proto: https`. Tell your framework to trust that header.
+
+## A 502 takes a few seconds on Windows
+
+Windows tries a refused connection again for about two seconds before it gives up, and hemo tries both `127.0.0.1` and `::1`.

@@ -1,0 +1,61 @@
+---
+title: Install
+description: Get hemo on macOS, Linux or Windows.
+---
+
+hemo is one file with no dependencies. The same file is the client and the relay.
+
+<Tabs items={['macOS and Linux', 'Windows', 'From source']}>
+<Tab value="macOS and Linux">
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/install.sh | sh
+```
+
+The script downloads the latest release, checks its SHA-256 checksum, and puts `hemo` in `~/.local/bin`. Set `HEMO_INSTALL` to use another folder.
+
+</Tab>
+<Tab value="Windows">
+
+```powershell
+irm https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/install.ps1 | iex
+```
+
+The script downloads the latest release, checks its SHA-256 checksum, puts `hemo.exe` in `%LOCALAPPDATA%\Programs\hemo`, and adds that folder to your `Path`. Open a new terminal afterwards.
+
+</Tab>
+<Tab value="From source">
+
+Install Clang first. On macOS it comes with the Xcode Command Line Tools. Then install Blood and build:
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+git clone https://github.com/KartikLabhshetwar/hemo
+cd hemo
+blood build -o hemo
+```
+
+hemo needs the version of Blood that `package.blood` names.
+
+</Tab>
+</Tabs>
+
+You can also download a file by hand from [the releases page](https://github.com/KartikLabhshetwar/hemo/releases).
+
+## Supported systems
+
+| System | Architecture | Tested |
+| --- | --- | --- |
+| macOS 15 or later | Apple Silicon | On every change |
+| macOS 15 or later | Intel | Built, not tested |
+| Linux, any distribution | x64 and arm64 | On every change |
+| Windows Server 2025 | x64 | On every change |
+
+The Linux files are statically linked, so they do not depend on the version of glibc. Windows 10 and 11 should work like Windows Server 2025, but nobody has tested them yet.
+
+## Check it
+
+```sh
+hemo --version
+```

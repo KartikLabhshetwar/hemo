@@ -1,0 +1,30 @@
+---
+title: Limits
+description: The bounds that keep one visitor or client from harming the rest.
+---
+
+| Limit | Value | When it is reached |
+| --- | --- | --- |
+| Open requests or connections per tunnel | 256, set with `--max-streams` | 503 |
+| Tunnels per relay | 1024 | The client is refused |
+| Visitor connections per relay | 8192 | New connections are closed |
+| Request or response head | 32 KiB and 128 fields | 431 or 502 |
+| Time to send a request head | 10 seconds | 408 |
+| New connection that sends nothing | 10 seconds | Closed |
+| Idle connection between requests | 180 seconds | Closed |
+| Request body that stops arriving | 60 seconds | 408 |
+| Service that stops reading an upload | 60 seconds, or 15 minutes for WebSockets and TCP | 504, or closed |
+| Visitor that stops reading a response | 60 seconds | Closed |
+| Client that stops reading | 60 seconds | Its tunnel is closed |
+
+## Memory
+
+The relay holds at most 64 KiB of unread data for each open request, plus 64 MiB shared by all of them. Fast transfers borrow from the shared part, up to 4 MiB each, and give it back when they end. When it is used up, transfers still work, but slower on long links.
+
+## Not supported
+
+- **HTTP/2 and HTTP/3 to the relay.** Caddy and Cloudflare speak them to visitors and pass on HTTP/1.1.
+- **UDP.**
+- **Several clients behind one name.** There is no load balancing.
+- **Half-closed HTTP requests.** A visitor that closes its sending side is treated as gone, as nginx does.
+- **Cut-off responses without a length.** If your service sends neither `Content-Length` nor chunks and dies halfway, the visitor cannot tell. HTTP/1.1 has no way to signal it.

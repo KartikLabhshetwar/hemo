@@ -1,0 +1,52 @@
+---
+title: Security
+description: What hemo protects, what it does not, and how to close the gap.
+---
+
+<Callout type="warn" title="The link is not encrypted">
+Traffic between the client and the relay can be read by anyone on the path between them. Read [Encrypt the link](#encrypt-the-link) before you send anything sensitive.
+</Callout>
+
+## What crosses which wire
+
+| Between | Protection |
+| --- | --- |
+| Visitor and your proxy | HTTPS, from Caddy or Cloudflare |
+| Proxy and relay | Plain HTTP on the same machine |
+| Relay and client | Authenticated when it connects, **not encrypted** |
+| Client and your service | Plain HTTP on your machine |
+
+The client and the relay each prove that they know the token, with an HMAC-SHA256 challenge. The token never crosses the network. After that, someone on the path can read the traffic, and an active attacker can change it.
+
+hemo could use Blood's TLS here. The Blood team says that its cryptography is unaudited and not for production, so we left it out. A lock that nobody has checked is worse than a clear warning. hemo does rely on Blood's HMAC and random numbers for the handshake.
+
+## Encrypt the link
+
+**With SSH**, for HTTP tunnels. Start the relay with `--control 127.0.0.1:7835` so that only the server itself can reach it. Then, on your machine:
+
+```sh
+ssh -N -L 7835:127.0.0.1:7835 you@relay.example.com
+hemo http 3000 --server localhost
+```
+
+**With WireGuard**, for HTTP and TCP tunnels. Put both machines on one WireGuard network, use the relay's address on it as `--server`, and allow port 7835 only from that network.
+
+## Choose a strong token
+
+Use `openssl rand -hex 24`. Someone who records a handshake can test guesses against it on their own computer, and a token that long cannot be guessed.
+
+Pass it in `HEMO_TOKEN` and not with `--token`. Other users of a machine can see command lines.
+
+Everyone with the token can open tunnels. None of them can take a name or port that another client holds. A name stays reserved for 120 seconds after its client disconnects.
+
+## Remember that a tunnel is public
+
+hemo adds no login. Anyone who knows or guesses the URL can reach your service, so do not rely on a random name to hide it.
+
+## What the relay defends against
+
+- It parses every request and response head and refuses ambiguous ones, such as a message with both `Content-Length` and `Transfer-Encoding`. One visitor's bytes cannot become part of another visitor's request.
+- It checks the length of every frame before it reads the content.
+- [Its limits](/docs/limits) bound how much memory a visitor or a client can make it hold.
+
+Every test run includes a thousand random hostile sessions. That is not an audit. Report a problem privately with [GitHub's form](https://github.com/KartikLabhshetwar/hemo/security/advisories/new).

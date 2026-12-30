@@ -1,0 +1,46 @@
+---
+title: Quickstart
+description: Run a relay and a tunnel on one machine, to see how they fit together.
+---
+
+You need hemo and a local web server. This page uses port 3000. If you have nothing to serve, run `python3 -m http.server 3000`.
+
+<Steps>
+<Step>
+
+### Start a relay
+
+```sh
+hemo server --domain localhost
+```
+
+It prints a random token, because you did not give it one. Copy it.
+
+</Step>
+<Step>
+
+### Open a tunnel
+
+In a second terminal:
+
+```sh
+hemo http 3000 --subdomain demo --token <the token>
+```
+
+</Step>
+<Step>
+
+### Visit it
+
+Open `http://demo.localhost:8080`. Browsers send every `.localhost` name to your own machine. With curl, name the host yourself:
+
+```sh
+curl -H "Host: demo.localhost" http://127.0.0.1:8080/
+```
+
+The client prints one line for each request. Open `http://localhost:4040` to look inside them.
+
+</Step>
+</Steps>
+
+To let other people in, [host the relay on a server](/docs/self-host).

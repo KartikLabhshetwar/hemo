@@ -1,0 +1,100 @@
+---
+title: Host a relay
+description: Run hemo on a server with your own domain and HTTPS.
+---
+
+You need a Linux server with a public address and a domain. hemo does not serve HTTPS itself, so a proxy in front of it holds the certificate. This guide uses Caddy.
+
+The examples use `*.tunnel.example.com` for the tunnels and `relay.example.com` for the clients.
+
+<Steps>
+<Step>
+
+### Point DNS at the server
+
+Add two records with the address of the server: `*.tunnel.example.com` and `relay.example.com`.
+
+</Step>
+<Step>
+
+### Install hemo on the server
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/install.sh | sudo HEMO_INSTALL=/usr/local/bin sh
+```
+
+</Step>
+<Step>
+
+### Write the settings
+
+This stores the domain and a random token in a file that only root can read:
+
+```sh
+printf 'HEMO_DOMAIN=tunnel.example.com\nHEMO_TOKEN=%s\n' "$(openssl rand -hex 24)" | sudo install -m 600 /dev/stdin /etc/hemo.env
+```
+
+</Step>
+<Step>
+
+### Run it as a service
+
+```sh
+sudo curl -fsSL https://raw.githubusercontent.com/KartikLabhshetwar/hemo/main/deploy/hemo.service -o /etc/systemd/system/hemo.service
+sudo systemctl enable --now hemo
+```
+
+[The unit file](https://github.com/KartikLabhshetwar/hemo/blob/main/deploy/hemo.service) runs hemo as a temporary user without access to the rest of the system.
+
+</Step>
+<Step>
+
+### Put Caddy in front
+
+A wildcard certificate needs the DNS challenge. Caddy therefore needs a module for your DNS provider. This `Caddyfile` uses [the one for Cloudflare](https://github.com/caddy-dns/cloudflare):
+
+```txt title="/etc/caddy/Caddyfile"
+*.tunnel.example.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+</Step>
+<Step>
+
+### Open the firewall
+
+| Port | For |
+| --- | --- |
+| 443 | Visitors |
+| 7835 | hemo clients |
+| 20000 to 20999 | TCP tunnels, if you want them |
+
+Keep 8080 closed. The relay listens for public HTTP on `127.0.0.1` only.
+
+</Step>
+<Step>
+
+### Connect from your machine
+
+```sh
+export HEMO_SERVER=relay.example.com
+export HEMO_TOKEN=<the token from /etc/hemo.env>
+hemo http 3000
+```
+
+</Step>
+</Steps>
+
+## Use Cloudflare Tunnel instead of Caddy
+
+Run `cloudflared` on the server and send `*.example.com` to `http://127.0.0.1:8080`. Cloudflare's free certificate covers one level of subdomain, so start the relay with `--domain example.com` and not a deeper name.
+
+hemo clients and TCP tunnels do not speak HTTP. Keep `relay.example.com` as a DNS-only record so that they reach the server directly. Nobody has tested this setup yet.
+
+## Update the relay
+
+Install the new version over the old one and run `sudo systemctl restart hemo`. Clients reconnect by themselves and keep their names. Requests in progress are cut off.

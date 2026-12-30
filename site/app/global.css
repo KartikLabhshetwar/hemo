@@ -1,0 +1,89 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+@theme {
+  --font-sans: var(--font-schibsted), system-ui, sans-serif;
+  --font-display: var(--font-schibsted), system-ui, sans-serif;
+  --font-mono: var(--font-martian), ui-monospace, monospace;
+
+  --color-artery: #c4122f;
+  --color-vein: #34507f;
+
+  --color-fd-background: #f6f8fb;
+  --color-fd-foreground: #131a29;
+  --color-fd-card: #ffffff;
+  --color-fd-card-foreground: #131a29;
+  --color-fd-popover: #ffffff;
+  --color-fd-popover-foreground: #131a29;
+  --color-fd-muted: #ebeff5;
+  --color-fd-muted-foreground: #54607a;
+  --color-fd-secondary: #e6ebf3;
+  --color-fd-secondary-foreground: #131a29;
+  --color-fd-accent: #e2e8f2;
+  --color-fd-accent-foreground: #131a29;
+  --color-fd-border: #d5dce8;
+  --color-fd-primary: #c4122f;
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-ring: #c4122f;
+}
+
+.dark {
+  --color-artery: #ff5a6e;
+  --color-vein: #86a5dc;
+
+  --color-fd-background: #121826;
+  --color-fd-foreground: #e6ebf5;
+  --color-fd-card: #192132;
+  --color-fd-card-foreground: #e6ebf5;
+  --color-fd-popover: #192132;
+  --color-fd-popover-foreground: #e6ebf5;
+  --color-fd-muted: #1d2639;
+  --color-fd-muted-foreground: #9aa7c1;
+  --color-fd-secondary: #212b41;
+  --color-fd-secondary-foreground: #e6ebf5;
+  --color-fd-accent: #26314a;
+  --color-fd-accent-foreground: #e6ebf5;
+  --color-fd-border: #2b3650;
+  --color-fd-primary: #ff7383;
+  --color-fd-primary-foreground: #121826;
+  --color-fd-ring: #ff7383;
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+code {
+  font-variant-ligatures: none;
+}
+
+:not(pre) > code {
+  font-size: 0.8125em;
+}
+
+.cell {
+  offset-rotate: 0deg;
+  animation: flow 5s linear infinite;
+}
+
+@keyframes flow {
+  from {
+    offset-distance: 0%;
+  }
+  to {
+    offset-distance: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cell {
+    animation: none;
+    display: none;
+  }
+}

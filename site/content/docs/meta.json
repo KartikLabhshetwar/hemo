@@ -1,0 +1,18 @@
+{
+  "pages": [
+    "index",
+    "install",
+    "quickstart",
+    "---Guides---",
+    "self-host",
+    "http",
+    "tcp",
+    "security",
+    "troubleshooting",
+    "---Reference---",
+    "cli",
+    "limits",
+    "benchmarks",
+    "protocol"
+  ]
+}

@@ -1,0 +1,45 @@
+---
+title: Commands
+description: Every option of every hemo command.
+---
+
+`hemo <command> --help` prints the same information.
+
+## hemo server
+
+Runs the relay.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--domain` | required, or `HEMO_DOMAIN` | Tunnels become subdomains of this name |
+| `--token` | random, or `HEMO_TOKEN` | Shared by all clients. At least 16 characters |
+| `--http` | `127.0.0.1:8080` | Address for public HTTP |
+| `--control` | `0.0.0.0:7835` | Address for clients. TCP tunnels use the same IP |
+| `--https` | off | Print `https` URLs, for a relay behind a proxy |
+| `--tcp-ports` | `20000-20999` | Public ports for TCP tunnels |
+| `--max-streams` | 256 | Open requests or connections per tunnel |
+
+## hemo http
+
+`hemo http <port>` exposes a local HTTP service.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `-s`, `--server` | `localhost`, or `HEMO_SERVER` | The relay, with an optional `:port` |
+| `-t`, `--token` | `HEMO_TOKEN` | The relay's token |
+| `--subdomain` | random | Name to ask for |
+| `--inspect-port` | 4040 | Port of [the inspector](/docs/http#inspect-and-replay-requests). 0 turns it off |
+
+## hemo tcp
+
+`hemo tcp <port>` exposes a local TCP service.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `-s`, `--server` | `localhost`, or `HEMO_SERVER` | The relay, with an optional `:port` |
+| `-t`, `--token` | `HEMO_TOKEN` | The relay's token |
+| `--remote-port` | assigned | Public port to ask for |
+
+## Reconnecting
+
+If the link drops, the client reconnects and asks for the same name or port. It waits about 1 second at first and at most 30 seconds later. It exits with an error when the relay refuses it, for example because the token is wrong.

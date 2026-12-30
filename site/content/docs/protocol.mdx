@@ -1,6 +1,9 @@
-# The hemo protocol, version 1
+---
+title: Protocol
+description: What a client and a relay send each other, in version 1.
+---
 
-This page describes what a hemo client and a hemo relay send each other over one TCP connection. [`src/wire.blood`](../src/wire.blood) encodes and decodes it.
+The client and the relay share one TCP connection. [`src/wire.blood`](https://github.com/KartikLabhshetwar/hemo/blob/main/src/wire.blood) encodes and decodes what crosses it.
 
 All integers are big-endian.
 
@@ -68,7 +71,9 @@ On an HTTP tunnel, each request head or response head is alone in one `Data` fra
 
 ## Flow control
 
-Each direction of a stream starts with 262144 bytes of credit. `Data` payload bytes spend it. The receiver returns credit with `Window` after it has written the bytes to its own socket. A peer that sends more than its credit, or grants more than 262144, closes the connection.
+Each direction of a stream starts with 65536 bytes of credit. `Data` payload bytes spend it. The receiver returns credit with `Window` after it has written the bytes to its own socket.
+
+A receiver may grant more than it received, so that a fast reader on a long link is not held back. hemo doubles a stream's window each time the reader keeps up. A peer that sends more than its credit, or grants more than 4194304 bytes in total, closes the connection.
 
 ## Liveness
 

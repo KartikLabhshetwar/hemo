@@ -1,0 +1,36 @@
+---
+title: Web services
+description: Give a local HTTP service a public URL, inspect its traffic and replay requests.
+---
+
+```sh
+hemo http 3000 --subdomain demo
+```
+
+Without `--subdomain`, the relay picks a random name. The client keeps its name when it reconnects.
+
+Paths, headers and bodies reach your service unchanged. That includes streaming responses, server-sent events, chunked uploads and WebSockets.
+
+## Allow the public host name
+
+Your service sees the public name in the `Host` header, such as `demo.tunnel.example.com`. Some development servers refuse names they do not know. Vite, for example, needs this:
+
+```ts title="vite.config.ts"
+export default {
+  server: { allowedHosts: ['.tunnel.example.com'] },
+};
+```
+
+## Inspect and replay requests
+
+The client serves a page at `http://localhost:4040` with the last 100 requests. If the port is busy, it tries the next nine. Use `--inspect-port` to choose another one, or `--inspect-port 0` to turn the page off.
+
+Open a request to see both sides of it. **Replay** sends it to your service again, straight from the client. This helps with webhooks: you can fix your handler and try the same delivery again.
+
+The client keeps the first 96 KiB of each request and response in memory, and nothing on disk. It can replay only what it kept whole. WebSocket messages are not recorded.
+
+The page listens on `127.0.0.1` and refuses other host names, so a website in your browser cannot read it or start a replay.
+
+## See the visitor's address
+
+Your service sees every connection arrive from `localhost`. Caddy adds the visitor's address in `X-Forwarded-For`.

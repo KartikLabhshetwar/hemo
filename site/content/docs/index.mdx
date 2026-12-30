@@ -1,0 +1,33 @@
+---
+title: What is hemo?
+description: A self-hosted tunnel that gives a port on your machine a public address.
+---
+
+hemo connects a port on your machine to a public URL, through a relay that runs on a server you own. It does the job of ngrok, without an account.
+
+```
+$ hemo http 3000 --server relay.example.com --subdomain demo
+inspect at http://localhost:4040
+https://demo.tunnel.example.com -> localhost:3000
+GET / 200 4ms
+```
+
+There are two parts, and both are the same program:
+
+- **The relay**, `hemo server`, runs on a machine with a public address. It accepts visitors and passes their traffic on.
+- **The client**, `hemo http` or `hemo tcp`, runs next to your service. It connects out to the relay, so your router and firewall need no changes.
+
+## When to use it
+
+hemo suits webhooks, demos, testing on a phone, and reaching a machine at home. A $5 server is enough to run a relay.
+
+hemo is young, and [Blood](https://blood-lang.org), the language it is written in, is too. Use a more mature tool, such as [frp](https://github.com/fatedier/frp), if you need encryption on the link without extra setup, load balancing, or years of production use behind it.
+
+## Next steps
+
+<Cards>
+  <Card title="Install hemo" href="/docs/install" description="macOS, Linux and Windows" />
+  <Card title="Quickstart" href="/docs/quickstart" description="A relay and a tunnel on one machine" />
+  <Card title="Host a relay" href="/docs/self-host" description="A real domain with HTTPS" />
+  <Card title="Security" href="/docs/security" description="What is protected and what is not" />
+</Cards>
